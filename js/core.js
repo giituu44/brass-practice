@@ -513,25 +513,33 @@ const TP = (() => {
   // Map a performance.now() time to the audio-clock time leaving the device
   // (`rawHeardTime`), and what actually reaches your ears (`heardTime`),
   // compensating for the calibrated audio offset in S.latencyMs.
-  let clockOffset = null, lastClockAt = 0;
+  let clockOffset = null, lastClockAt = 0, clockUsingTs = false;
   function rawHeardTime(perf = performance.now()) {
     const ctx = audio();
     const nowPerf = performance.now();
     const p = (typeof perf === 'number' && perf > 0 && Math.abs(perf - nowPerf) < 5000) ? perf : nowPerf;
     const ts = ctx.getOutputTimestamp ? ctx.getOutputTimestamp() : null;
     let rawOffset = ctx.currentTime - (ctx.outputLatency || ctx.baseLatency || 0) - nowPerf / 1000;
-    if (ts && ts.performanceTime > 0 && ts.contextTime > 0) {
+    let useTs = false;
+    if (ts && ts.performanceTime > 0 && ts.contextTime > 0 && Math.abs(nowPerf - ts.performanceTime) < 300) {
       const tsOffset = ts.contextTime - ts.performanceTime / 1000;
       const impliedLag = ctx.currentTime - (tsOffset + nowPerf / 1000);
-      if (impliedLag >= -0.05 && impliedLag <= 0.5) rawOffset = tsOffset;
+      if (impliedLag >= -0.05 && impliedLag <= 0.5) {
+        rawOffset = tsOffset;
+        useTs = true;
+      }
     }
-    if (clockOffset === null || ctx.state !== 'running' || Math.abs(rawOffset - clockOffset) > 0.08) {
+    if (clockOffset === null || ctx.state !== 'running' || useTs !== clockUsingTs || Math.abs(rawOffset - clockOffset) > 0.08) {
       clockOffset = rawOffset;
       lastClockAt = nowPerf;
-    } else if (nowPerf - lastClockAt >= 12) {
-      clockOffset = clockOffset * 0.94 + rawOffset * 0.06;
-      lastClockAt = nowPerf;
+    } else {
+      const dt = (nowPerf - lastClockAt) / 1000;
+      if (dt >= 0.012) {
+        clockOffset += (rawOffset - clockOffset) * (1 - Math.exp(-dt / 0.25));
+        lastClockAt = nowPerf;
+      }
     }
+    clockUsingTs = useTs;
     return clockOffset + p / 1000;
   }
   const heardTime = (perf = performance.now()) => rawHeardTime(perf) - (S.latencyMs || 0) / 1000;
@@ -649,12 +657,16 @@ const TP = (() => {
       if (r > peak) peak = r;
     }
     if (peak < 1e-4) return { trim: 0, lead: 0 };
-    let iStart = 0;
-    while (iStart < rms.length && rms[iStart] < 0.06 * peak) iStart++;
-    const trim = Math.max(0, (iStart * hop) / sr - 0.006);
-    let iBeat = iStart;
-    while (iBeat < rms.length && rms[iBeat] < 0.40 * peak) iBeat++;
-    const lead = Math.max(0, Math.min(0.065, (iBeat * hop) / sr - trim));
+    let i06 = 0;
+    while (i06 < rms.length && rms[i06] < 0.06 * peak) i06++;
+    let i20 = i06;
+    while (i20 < rms.length && rms[i20] < 0.20 * peak) i20++;
+    let i40 = i20;
+    while (i40 < rms.length && rms[i40] < 0.40 * peak) i40++;
+    const trim = ((i20 - i06) * hop) / sr > 0.08
+      ? Math.max(0, (i20 * hop) / sr - 0.015)
+      : Math.max(0, (i06 * hop) / sr - 0.006);
+    const lead = Math.max(0, Math.min(0.065, (i40 * hop) / sr - trim));
     return { trim, lead };
   }
   const onsetCache = {};
@@ -844,7 +856,7 @@ const TP = (() => {
   function playBuffer(buf, rate, dur, t, vol = 1, id = '', sampleHz = 0, setName = tone(), scheduled = false) {
     const src = actx.createBufferSource();
     const onset = id ? getSampleOnset(id, buf) : null;
-    const rawOffset = onset ? onset.trim : 0;
+    const rawOffset = onset ? (scheduled ? onset.trim : onset.trim + Math.min(0.022, onset.lead * 0.45)) : 0;
     const leadShift = scheduled && onset ? onset.lead / rate : 0;
     const startAt = Math.max(actx.currentTime, t - leadShift);
     const endAt = Math.max(startAt + 0.02, t + dur);
@@ -900,7 +912,7 @@ const TP = (() => {
 
     const out = actx.createGain();
     out.gain.setValueAtTime(0.0001, t);
-    out.gain.exponentialRampToValueAtTime(0.3 * vol, t + 0.05);
+    out.gain.linearRampToValueAtTime(0.3 * vol, t + 0.012);
     out.gain.setValueAtTime(0.3 * vol, t + dur - release);
     out.gain.exponentialRampToValueAtTime(0.0001, t + dur);
 
@@ -1145,22 +1157,68 @@ const TP = (() => {
     for (const m of ALL_MIDI) if (FINGERINGS[m].includes(f) && (best === null || Math.abs(m - target) < Math.abs(best - target))) best = m;
     return best;
   }
+  function playLiveNote(item, at, dur, vol = 1) {
+    const seq = item.run._liveSeq = (item.run._liveSeq || 0) + 1;
+    if (item.run._liveNote) { try { item.run._liveNote.stop(); } catch (e) { /* done */ } item.run._liveNote = null; }
+    playMidi(item.midi, dur, at, true, vol).then(n => {
+      if (item.run.stopped || seq !== item.run._liveSeq) { try { n.stop(); } catch (e) { /* done */ } return; }
+      item.run._liveNote = n;
+      item.run.add(n);
+    });
+  }
   function tryHit(item, f) {
     if (item.played || !checkFingering(item.midi, f).ok) return;
     item.played = true;
     const left = Math.max(0.15, item.dur - Math.max(0, heardTime() - item.t));
-    item.run.play(item.midi, left * 0.95, 0, true);
+    playLiveNote(item, 0, left * 0.95);
   }
   function soundAsYouPlay(run, t, midi, dur, grace) {
     if (!S.youSound) return;
     const item = { run, t, midi, dur, played: false };
-    run.at(t - 0.01, () => { live.add(item); tryHit(item, fingering()); });
+    const nowCtx = (actx || audio()).currentTime;
+    const preDelay = Math.max(0, (t - 0.025 - nowCtx) * 1000);
+    run.timers.push(setTimeout(() => {
+      if (run.stopped || item.played) return;
+      const lag = Math.max(0, actx.currentTime - heardTime());
+      const f = fingering();
+      if (checkFingering(midi, f).ok && (lag <= 0.11 || !run._prevMidi || !checkFingering(run._prevMidi, f).ok)) {
+        item.played = true;
+        playLiveNote(item, t, dur * 0.95);
+      }
+    }, preDelay));
+    run.at(t - 0.015, () => {
+      run._prevMidi = midi;
+      if (!item.played) { live.add(item); tryHit(item, fingering()); }
+    });
     run.at(t + grace, () => {
       live.delete(item);
       if (item.played || !S.wrongSound) return;
       const w = producedBy(fingering(), midi);
-      if (w !== null && w !== midi) run.play(w, Math.min(dur, 0.6), 0, true, 0.5);
+      if (w !== null && w !== midi) playLiveNote({ run, midi: w }, 0, Math.min(dur, 0.6), 0.5);
     });
+  }
+
+  // Match calibration taps / mic note starts to expected clicks inside an asymmetric
+  // physical range [-150 ms, +580 ms], keeping at most the closest tap per click.
+  function matchCalibrationOffsets(taps, clicks, minOff = -0.15, maxOff = 0.58) {
+    if (!taps || !taps.length || !clicks || !clicks.length) return [];
+    const bestByClick = new Map();
+    for (const tap of taps) {
+      let bestIdx = -1, bestAbs = Infinity, bestOff = 0;
+      for (let i = 0; i < clicks.length; i++) {
+        const off = tap - clicks[i];
+        if (off >= minOff && off <= maxOff && Math.abs(off) < bestAbs) {
+          bestIdx = i;
+          bestAbs = Math.abs(off);
+          bestOff = off;
+        }
+      }
+      if (bestIdx >= 0) {
+        const prev = bestByClick.get(bestIdx);
+        if (!prev || bestAbs < prev.abs) bestByClick.set(bestIdx, { abs: bestAbs, off: bestOff });
+      }
+    }
+    return [...bestByClick.values()].map(x => x.off).sort((a, b) => a - b);
   }
 
   // ---------- scheduling ----------
@@ -1184,6 +1242,7 @@ const TP = (() => {
       piano(midi, dur, t, vol) { run.add(playPiano(midi, dur, t, vol)); },
       stop() {
         run.stopped = true;
+        for (const it of live) if (it.run === run) live.delete(it);
         run.nodes.forEach(n => { try { n.stop(); } catch (e) { /* already stopped */ } });
         run.timers.forEach(clearTimeout);
         clearInterval(run.interval);
@@ -1321,7 +1380,7 @@ const TP = (() => {
     keyFifths, keySigAcc, shownAccidentals, majorLetters,
     el, stepOf, yOf, stepRange, drawStaff, drawStaffBase, staffStart, accGlyph, useClef, comboCents,
     clef: () => clef,
-    audio, rawHeardTime, heardTime, preload, playMidi, playSolo, playPiano, click, makeRun, hz, measureSampleOnset, findSampleLoop, renderSampleLoop,
+    audio, rawHeardTime, heardTime, preload, playMidi, playSolo, playPiano, click, makeRun, hz, measureSampleOnset, findSampleLoop, renderSampleLoop, matchCalibrationOffsets,
     VALVE_KEYS, held, touched, fingering, renderValves, markAnswer, setOpenCue, setValvesLocking, clearLatched, resetValves,
     logValves, fingeringAt, judgeBeat, onValves: fn => valveListeners.push(fn), setSubmitLabel,
     inputTime, graceFor, timingScale, soundAsYouPlay, producedBy,

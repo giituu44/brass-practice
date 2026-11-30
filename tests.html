@@ -325,6 +325,23 @@
     const sigFast = new Float32Array(Math.round(0.3 * sRate));
     for (let i = 0; i < sigFast.length; i++) sigFast[i] = 0.5 * Math.sin(2 * Math.PI * 116.54 * i / sRate);
     eq('Instant-onset tone needs zero silence trim', TP.measureSampleOnset(sigFast, sRate).trim, 0);
+    const sigWhisper = new Float32Array(Math.round(0.6 * sRate));
+    for (let i = 0; i < sigWhisper.length; i++) {
+      const amp = i < Math.round(0.2 * sRate) ? 0.04 : 0.5;
+      sigWhisper[i] = amp * Math.sin(2 * Math.PI * 116.54 * i / sRate);
+    }
+    const oWhisper = TP.measureSampleOnset(sigWhisper, sRate);
+    check('Sample onset skips long quiet pre-roll', oWhisper.trim >= 0.17, `trim=${(oWhisper.trim * 1000).toFixed(1)}ms`);
+
+    // 2b) Calibration offset matcher handles Bluetooth (+340 ms), negative (-60 ms), count-in & double taps.
+    const calClicks = [3.0, 3.75, 4.5, 5.25, 6.0, 6.75];
+    const offsBt = TP.matchCalibrationOffsets(calClicks.map(c => c + 0.34), calClicks);
+    check('Calibration matcher keeps +340 ms Bluetooth delay positive', offsBt.length === 6 && Math.round(offsBt[offsBt.length >> 1] * 1000) === 340,
+      offsBt.map(x => Math.round(x * 1000)).join(','));
+    const offsNeg = TP.matchCalibrationOffsets(calClicks.map(c => c - 0.06), calClicks);
+    eq('Calibration matcher handles -60 ms negative offset', Math.round(offsNeg[offsNeg.length >> 1] * 1000), -60);
+    const offsMix = TP.matchCalibrationOffsets([2.25, 3.11, 3.22, 3.86, 4.61, 5.36, 6.11, 6.86], calClicks);
+    check('Calibration matcher ignores count-in taps and keeps one tap per click', offsMix.length === 6 && Math.round(offsMix[0] * 1000) === 110);
 
     // 3) judgeBeat handles early switch-away, near-beat landing, late landing, and brief pass-throughs.
     TP.S.latencyMs = 0;
@@ -441,6 +458,11 @@
         F.openSettings('look');
         await new Promise(r => setTimeout(r, 400));
         check('Settings says whether the browser will keep your progress', w.document.getElementById('dsKeep').textContent.length > 20);
+        const latInput = w.document.getElementById('setLatency');
+        const oldLat = latInput.value;
+        latInput.value = '73';
+        check('Audio offset accepts 1 ms calibration values without step error', latInput.checkValidity() && !!w.document.getElementById('calTestBtn'));
+        latInput.value = oldLat;
         w.document.getElementById('settings').close();
         check('Still no errors', !errors.length, errors.slice(0, 3).join(' · '));
       } catch (e) { check('The new features run', false, e.message); }

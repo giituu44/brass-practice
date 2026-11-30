@@ -642,8 +642,9 @@
         </label>
         <label>Audio offset (ms)
           <span class="cal-row">
-            <input type="number" id="setLatency" class="num-input" min="-100" max="400" step="10" title="Bluetooth headphones are often 100–300 ms behind. Raise this if your notes are marked late.">
+            <input type="number" id="setLatency" class="num-input" min="-150" max="600" step="1" title="Bluetooth headphones are often 100–350 ms behind. Raise this if your notes are marked late.">
             <button type="button" id="calBtn" class="small-btn" title="Tap along to the clicks to measure it">Calibrate…</button>
+            <button type="button" id="calTestBtn" class="small-btn" title="Flash dots on the calibrated beat and tap Space to check your sync">Test</button>
           </span>
         </label>
       </div>
@@ -676,7 +677,7 @@
         </label>
         <label>Mic delay (ms)
           <span class="cal-row">
-            <input type="number" id="setMicLatency" class="num-input" min="-100" max="400" step="5" title="How late the mic hears you. Raise it if notes you play on time are marked late.">
+            <input type="number" id="setMicLatency" class="num-input" min="-150" max="600" step="1" title="How late the mic hears you. Raise it if notes you play on time are marked late.">
             <button type="button" id="micCalBtn" class="small-btn" title="Play short notes on the clicks to measure it">Calibrate…</button>
           </span>
         </label>

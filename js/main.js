@@ -202,12 +202,30 @@
     });
   }
   // ---------- calibrate the audio offset: tap along to clicks ----------
-  let cal = null;
+  let cal = null, calTest = null;
+  function stopCalTest(hide = false) {
+    if (!calTest) return;
+    calTest.r.stop();
+    calTest = null;
+    $('calTestBtn').textContent = 'Test';
+    if ($('calDots')) [...$('calDots').children].forEach(d => d.classList.remove('on'));
+    if (hide && !cal) $('calBox').hidden = true;
+  }
+  $('setLatency').addEventListener('input', () => {
+    const raw = $('setLatency').value;
+    if (raw === '' || raw === '-') return;
+    const v = Number(raw);
+    if (!Number.isFinite(v)) return;
+    S.latencyMs = Math.max(-150, Math.min(600, Math.round(v)));
+    saveSoon();
+  });
   $('calBtn').addEventListener('click', async () => {
-    if (cal) return;
+    if (cal || micCal) return;
+    stopCalTest();
+    $('calBtn').blur();
     const ctx = TP.audio();
     await ctx.resume();
-    const r = TP.makeRun(), BEAT = 0.6, LEAD = 4, TAPS = 8;
+    const r = TP.makeRun(), BEAT = 0.75, LEAD = 4, TAPS = 8;
     const t0 = ctx.currentTime + 0.5;
     const clicks = [];
     const rawAt = (t, fn) => {
@@ -231,38 +249,84 @@
     rawAt(t0 + LEAD * BEAT, () => dots.forEach(d => d.classList.remove('on')));
     $('calMsg').innerHTML = 'Listen for 4 clicks, then tap <kbd>Space</kbd> exactly on each of the next 8.';
     cal = { r, taps: [], clicks };
-    rawAt(t0 + (LEAD + TAPS) * BEAT + 0.5, () => {
-      // Measure absolute residual delay from raw hardware output so re-calibrating never drifts.
-      const offs = [];
-      for (const tap of cal.taps) {
-        const near = clicks.reduce((a, c) => (Math.abs(c - tap) < Math.abs(a - tap) ? c : a));
-        if (Math.abs(near - tap) < 0.35) offs.push(tap - near);
-      }
+    rawAt(t0 + (LEAD + TAPS) * BEAT + 0.65, () => {
+      const offs = TP.matchCalibrationOffsets(cal.taps, clicks, -0.15, 0.58);
       dots.forEach(d => d.classList.remove('on'));
       cal = null;
       if (offs.length < 5) { $('calMsg').textContent = 'Not enough taps landed near the clicks — try again.'; return; }
-      offs.sort((a, b) => a - b);
       const med = offs[offs.length >> 1];
       const devs = offs.map(o => Math.abs(o - med)).sort((a, b) => a - b);
       const madMs = Math.round(devs[devs.length >> 1] * 1000);
-      const ms = Math.max(-100, Math.min(400, Math.round(med * 1000)));
+      const ms = Math.max(-150, Math.min(600, Math.round(med * 1000)));
       S.latencyMs = ms;
       S.audioCalibrated = true;
       $('setLatency').value = ms;
       save();
-      $('calMsg').textContent = `Done — offset set to ${ms} ms (±${madMs} ms).` + (ms > 80 ? ' (Bluetooth headphones? Wired ones are much tighter.)' : '');
+      $('calMsg').textContent = `Done — offset set to ${ms} ms (±${madMs} ms). Press Test to verify.`
+        + (ms > 80 ? ' (Bluetooth adds delay to live "Hear your note" sound; wired headphones or Guide mode stay tightest.)' : '');
     });
   });
+  $('calTestBtn').addEventListener('click', async () => {
+    if (calTest) { stopCalTest(true); return; }
+    if (cal || micCal) return;
+    $('calTestBtn').blur();
+    const ctx = TP.audio();
+    await ctx.resume();
+    const r = TP.makeRun(), BEAT = 0.65;
+    $('calBox').hidden = false;
+    $('calDots').innerHTML = '<span class="dot"></span>'.repeat(4);
+    const dots = [...$('calDots').children];
+    $('calTestBtn').textContent = 'Stop';
+    $('calMsg').innerHTML = 'Dots flash on the calibrated beat. Tap <kbd>Space</kbd> on each click — tweak <b>Audio offset</b> live until error is near 0 ms.';
+    const st = { r, clicks: [], errs: [], beat: 0, next: ctx.currentTime + 0.15 };
+    calTest = st;
+    const tick = () => {
+      if (calTest !== st) return;
+      while (st.next < ctx.currentTime + 0.2) {
+        const t = st.next, b = st.beat++;
+        r.click(t, b % 4 === 0);
+        st.clicks.push(t);
+        if (st.clicks.length > 24) st.clicks.shift();
+        r.at(t, () => {
+          if (calTest !== st) return;
+          dots.forEach((d, j) => d.classList.toggle('on', j === b % 4));
+        });
+        st.next += BEAT;
+      }
+      if (r.nodes.length > 16) r.nodes.splice(0, r.nodes.length - 16);
+      if (r.timers.length > 32) r.timers.splice(0, r.timers.length - 32);
+    };
+    tick();
+    r.interval = setInterval(tick, 25);
+  });
   dlg.addEventListener('keydown', e => {
-    if (cal && !e.repeat && (e.key === ' ' || TP.VALVE_KEYS[e.key.toLowerCase()])) {
-      e.preventDefault();
-      cal.taps.push(TP.rawHeardTime(e.timeStamp));
+    if (e.repeat || (!cal && !calTest)) return;
+    const inInput = e.target.closest && e.target.closest('input, textarea, select');
+    if (e.key !== ' ' && (inInput || !TP.VALVE_KEYS[e.key.toLowerCase()])) return;
+    e.preventDefault();
+    if (cal) {
+      const tapRaw = TP.rawHeardTime(e.timeStamp);
+      if (tapRaw < cal.clicks[0] - 0.16) return;
+      cal.taps.push(tapRaw);
       $('calMsg').textContent = `Listening… (${Math.min(cal.taps.length, cal.clicks.length)} / ${cal.clicks.length} taps)`;
       return;
+    }
+    if (calTest && calTest.clicks.length) {
+      const t = TP.inputTime(e.timeStamp);
+      const near = calTest.clicks.reduce((a, c) => (Math.abs(c - t) < Math.abs(a - t) ? c : a));
+      if (Math.abs(t - near) > 0.32) return;
+      const errMs = Math.round((t - near) * 1000);
+      calTest.errs.push(errMs);
+      if (calTest.errs.length > 8) calTest.errs.shift();
+      const avg = Math.round(calTest.errs.reduce((s, x) => s + x, 0) / calTest.errs.length);
+      $('calMsg').textContent = Math.abs(errMs) <= 15
+        ? `Spot on (${errMs >= 0 ? '+' : ''}${errMs} ms · avg ${avg >= 0 ? '+' : ''}${avg} ms)`
+        : `${Math.abs(errMs)} ms ${errMs > 0 ? 'late' : 'early'} (avg ${avg >= 0 ? '+' : ''}${avg} ms — adjust offset live)`;
     }
   }, true);
   dlg.addEventListener('close', () => {
     if (cal) { cal.r.stop(); cal = null; }
+    stopCalTest(true);
     $('calBox').hidden = true;
   });
 
@@ -300,6 +364,8 @@
   let micCal = null;
   $('micCalBtn').addEventListener('click', async () => {
     if (micCal || cal) return;
+    stopCalTest(true);
+    $('micCalBtn').blur();
     if (!await micOn()) return;
     const ctx = TP.audio();
     await ctx.resume();
@@ -322,23 +388,21 @@
       micCal = null;
       dots.forEach(d => d.classList.remove('on'));
       // Note starts that really were notes (a pitch on your instrument follows), against the nearest click.
-      const offs = [];
-      for (const s of TP.mic.noteStarts(rs, m => !!FINGERINGS[m])) {
-        const near = clicks.reduce((a, c) => (Math.abs(c - s) < Math.abs(a - s) ? c : a));
-        if (Math.abs(near - s) < 0.35) offs.push(s - near);
-      }
+      const offs = TP.matchCalibrationOffsets(TP.mic.noteStarts(rs, m => !!FINGERINGS[m]), clicks, -0.15, 0.58);
       if (!micStillNeeded() && !$('micTestBtn').dataset.mine) TP.mic.stop();
       if (offs.length < 5) {
         $('micCalMsg').textContent = `Only ${offs.length} of 8 notes were heard near the clicks — try again (louder, shorter notes; check Mic sensitivity).`;
         return;
       }
-      offs.sort((a, b) => a - b);
-      const ms = Math.max(-100, Math.min(400, (S.micLatencyMs || 0) + Math.round(offs[offs.length >> 1] * 200) * 5));
+      const med = offs[offs.length >> 1];
+      const devs = offs.map(o => Math.abs(o - med)).sort((a, b) => a - b);
+      const madMs = Math.round(devs[devs.length >> 1] * 1000);
+      const ms = Math.max(-150, Math.min(600, (S.micLatencyMs || 0) + Math.round(med * 1000)));
       S.micLatencyMs = ms;
       S.micCalibrated = true;
       $('setMicLatency').value = ms;
       save();
-      $('micCalMsg').textContent = `Done — mic delay set to ${ms} ms (from ${offs.length} notes).`;
+      $('micCalMsg').textContent = `Done — mic delay set to ${ms} ms (±${madMs} ms, from ${offs.length} notes).`;
     });
   });
   TP.mic.on(r => { if (micCal) micCal.readings.push(r); });
@@ -377,6 +441,7 @@
   const openSettings = () => { if (active) active.leave(); fillSettings(); TP.renderDataSafety(); dlg.showModal(); };
   // Settings in sections, one at a time.
   function settingsSection(sec) {
+    if (sec !== 'timing') stopCalTest(true);
     dlg.querySelectorAll('.set-seg button').forEach(b => b.classList.toggle('active', b.dataset.sec === sec));
     dlg.querySelectorAll('.set-sec').forEach(d => { d.hidden = d.dataset.sec !== sec; });
   }
@@ -408,11 +473,11 @@
       handsFree: $('setHandsFree').checked,
       pedal: $('setPedal').checked,
       micSens: $('setMicSens').value,
-      micLatencyMs: Math.max(-100, Math.min(400, Number($('setMicLatency').value) || 0)),
+      micLatencyMs: Math.max(-150, Math.min(600, Number($('setMicLatency').value) || 0)),
       youSound: $('setYouSound').checked,
       wrongSound: $('setWrongSound').checked,
       timing: $('setTiming').value,
-      latencyMs: Math.max(-100, Math.min(400, Number($('setLatency').value) || 0)),
+      latencyMs: Math.max(-150, Math.min(600, Number($('setLatency').value) || 0)),
       theme: $('setTheme').value,
       keepAwake: $('setAwake').checked,
       cbColors: $('setCB').checked,

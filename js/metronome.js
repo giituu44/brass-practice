@@ -16,8 +16,19 @@
     return out;
   }
 
-  let timer = 0, next = 0, tick = 0, gapAt = null, wasSilent = false;
+  let timer = 0, timers = [], next = 0, tick = 0, gapAt = null, wasSilent = false;
   const LOOKAHEAD = 0.12;
+
+  function atAudio(t, extraMs, fn) {
+    const myTimer = timer;
+    const fire = () => {
+      if (!timer || timer !== myTimer) return;
+      const rem = (t - TP.heardTime()) * 1000 + extraMs;
+      if (rem > 4) { timers.push(setTimeout(fire, rem)); return; }
+      fn();
+    };
+    timers.push(setTimeout(fire, Math.max(0, (t - TP.heardTime()) * 1000 + extraMs)));
+  }
 
   function blip(at, level) {
     const ctx = TP.audio();
@@ -42,7 +53,7 @@
       const perBar = m.beats * m.sub;
       const k = tick % perBar, bar = Math.floor(tick / perBar);
       // Speed up at the start of every few bars.
-      if (k === 0 && bar > 0 && up && bar % every === 0) { m.bpm = Math.min(260, m.bpm + up); setTimeout(render, Math.max(0, (next - ctx.currentTime) * 1000)); }
+      if (k === 0 && bar > 0 && up && bar % every === 0) { m.bpm = Math.min(260, m.bpm + up); atAudio(next, 0, render); }
       // Gaps: some bars are silent (the lights keep going, dimmed).
       const silent = play && mute && bar % (play + mute) >= play;
       // When the click comes back after silent bars, see how far you drifted (with the mic).
@@ -50,7 +61,7 @@
         if (silent && !wasSilent) gapAt = next;
         if (!silent && wasSilent && gapAt !== null) {
           const a = gapAt, b = next, step = 60 / m.bpm / m.sub;
-          setTimeout(() => drift(a, b, step), Math.max(0, (b - ctx.currentTime) * 1000) + 400);
+          atAudio(b, 400, () => drift(a, b, step));
           gapAt = null;
         }
         wasSilent = silent;
@@ -60,11 +71,12 @@
       if (!silent) blip(next, level);
       if (k % m.sub === 0) {
         const at = next;
-        setTimeout(() => light(beat, silent), Math.max(0, (at - TP.heardTime()) * 1000));
+        atAudio(at, 0, () => light(beat, silent));
       }
       next += 60 / m.bpm / m.sub;
       tick++;
     }
+    if (timers.length > 64) timers.splice(0, 32);
   }
   function light(beat, silent) {
     if (!timer) return;
@@ -105,6 +117,9 @@
   function stop() {
     clearInterval(timer);
     timer = 0;
+    timers.forEach(clearTimeout);
+    timers = [];
+    $('metro').classList.remove('pulse');
     render();
   }
   function setBpm(v) {

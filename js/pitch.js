@@ -269,7 +269,7 @@ TP.mic = (() => {
       // heardTime() each tick; the gap between the two only changes when the output does.
       // (Just after audio starts, the output clock can report nonsense: skip those.)
       const d = now - TP.heardTime();
-      if (d >= -0.15 && d < 0.8) lag = lag === null || Math.abs(d - lag) > 0.08 ? d : lag * 0.96 + d * 0.04;
+      if (d >= -0.2 && d < 0.9) lag = lag === null || Math.abs(d - lag) > 0.08 ? d : lag * 0.96 + d * 0.04;
       else if (lag === null) lag = ctx.outputLatency || ctx.baseLatency || 0;
       // Settings → Mic delay: how late the mic hears you, measured by calibrating.
       const reading = step(buf, fresh, now - lag - half - EVERY_MS / 2000 - (TP.S.micLatencyMs || 0) / 1000, true);
