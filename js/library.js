@@ -368,4 +368,15 @@ Q:3/8=50
 K:C
 !f! C,6 | B,,6 | C,6 | A,,6 | B,,6 | G,,6 | A,,6 | A,,6 | !ff! C,6 | C,6 | D,6 | C,6 | B,,6 | A,,6 | G,,6 | B,,6 | C,6 | B,,6 | A,,6- | A,,6 |]`,
   },
+  {
+    id: 'excerpt-feste-romane-circenses', cat: 'Excerpts', level: 3, title: 'Feste Romane, I. Circenses — Precipitando to [6]', composer: 'O. Respighi (wind orchestra)',
+    note: 'Precipitando (♩ = 126) into [6] Allegro (2/2, 𝅗𝅥 = 80). Heavy, accented sixteenths — start slow and loop bars 1–3, watching the enharmonic sharps (B♯1, E♯2, F𝄪2, B♯2, E♯3).',
+    abc: `T:Feste Romane, I. Circenses — Precipitando to [6]
+C:O. Respighi (wind orchestra)
+M:4/4
+L:1/16
+Q:1/4=126
+K:A
+z !ff! F,,=F,,E,, ^D,,=D,,A,,,C,, ^B,,,C,,^F,,^E,, G,,A,,E,,F,, | G,,A,,^E,,F,, ^^F,,G,,A,,B,, ^B,,C,^E,F, E,=E,^D,=D, | =C,=D,^D,E, C,=D,^D,E, C,=D,^D,E, C,=D,^D,E, | [M:2/2] z4 !fff! =C,12- | =C,16 | =C,,2 z2 z4 z8 |]`,
+  },
 ];
