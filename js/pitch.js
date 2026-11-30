@@ -3,7 +3,7 @@
 // ~30 and ~400 Hz, so a ~12 kHz rate is plenty and keeps it cheap.
 TP.mic = (() => {
   'use strict';
-  const FFT = 4096, DECIM = 4, EVERY_MS = 40;
+  const FFT = 4096, DECIM = 4, EVERY_MS = 20;
   const MIN_HZ = 27, MAX_HZ = 500, MIN_RMS = 0.003, MIN_CLARITY = 0.8;
   // Quietest signal treated as playing; Settings → Mic sensitivity scales it
   // (low = needs more sound, for noisy rooms; high = for quiet mics).
@@ -269,13 +269,13 @@ TP.mic = (() => {
       // heardTime() each tick; the gap between the two only changes when the output does.
       // (Just after audio starts, the output clock can report nonsense: skip those.)
       const d = now - TP.heardTime();
-      if (d >= 0 && d < 0.5) lag = lag === null ? d : lag * 0.98 + d * 0.02;
+      if (d >= -0.15 && d < 0.8) lag = lag === null || Math.abs(d - lag) > 0.08 ? d : lag * 0.96 + d * 0.04;
       else if (lag === null) lag = ctx.outputLatency || ctx.baseLatency || 0;
       // Settings → Mic delay: how late the mic hears you, measured by calibrating.
-      const reading = step(buf, fresh, now - lag - half - 0.02 - (TP.S.micLatencyMs || 0) / 1000, true);
+      const reading = step(buf, fresh, now - lag - half - EVERY_MS / 2000 - (TP.S.micLatencyMs || 0) / 1000, true);
       current = reading;
       log.push(reading);
-      if (log.length > 600) log.splice(0, 300);
+      if (log.length > 1200) log.splice(0, 600);
       listeners.forEach(fn => fn(reading));
       // Sound from the horn: counts as time playing (Progress, rest reminders).
       if (reading.midi !== null && TP.played) TP.played(EVERY_MS / 1000);

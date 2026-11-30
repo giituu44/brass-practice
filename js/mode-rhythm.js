@@ -266,8 +266,14 @@
 
   // Run fn when audio time t is actually heard.
   function at(t, fn) {
-    const delay = Math.max(0, (t - TP.heardTime()) * 1000);
-    running.timers.push(setTimeout(fn, delay));
+    const r = running;
+    const fire = () => {
+      if (running !== r) return;
+      const rem = (t - TP.heardTime()) * 1000;
+      if (rem > 4) { r.timers.push(setTimeout(fire, rem)); return; }
+      fn();
+    };
+    r.timers.push(setTimeout(fire, Math.max(0, (t - TP.heardTime()) * 1000)));
   }
 
   function stopAll() {
@@ -348,7 +354,7 @@
       if (kind === 'hear') {
         // A tied note sounds for both halves.
         const dur = e.dur + (e.tie && pattern[i + 1] ? pattern[i + 1].dur : 0);
-        TP.playMidi(PLAY_NOTE, Math.min(dur * unit * 0.9, 1.2), t).then(n => running && running.nodes.push(n));
+        TP.playMidi(PLAY_NOTE, Math.max(0.12, dur * unit * 0.92), t).then(n => running && running.nodes.push(n));
       }
       at(t, () => setActive(e));
     });

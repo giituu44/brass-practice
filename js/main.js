@@ -105,7 +105,7 @@
         const v = TP.VALVE_KEYS[k];
         if (e.code) downCodes.set(e.code, v);
         TP.held.add(v);
-        TP.renderValves();
+        TP.renderValves(e.timeStamp);
       }
       return;
     }
@@ -117,7 +117,7 @@
   document.addEventListener('keyup', e => {
     const v = (e.code && downCodes.get(e.code)) || TP.VALVE_KEYS[e.key.toLowerCase()];
     if (e.code) downCodes.delete(e.code);
-    if (v) { TP.held.delete(v); TP.renderValves(); }
+    if (v) { TP.held.delete(v); TP.renderValves(e.timeStamp); }
   });
   window.addEventListener('blur', () => { downCodes.clear(); TP.held.clear(); TP.touched.clear(); TP.renderValves(); });
 
@@ -210,44 +210,61 @@
     const r = TP.makeRun(), BEAT = 0.6, LEAD = 4, TAPS = 8;
     const t0 = ctx.currentTime + 0.5;
     const clicks = [];
+    const rawAt = (t, fn) => {
+      const fire = () => {
+        if (r.stopped) return;
+        const rem = (t - TP.rawHeardTime()) * 1000;
+        if (rem > 4) { r.timers.push(setTimeout(fire, rem)); return; }
+        fn();
+      };
+      r.timers.push(setTimeout(fire, Math.max(0, (t - TP.rawHeardTime()) * 1000)));
+    };
     $('calBox').hidden = false;
     $('calDots').innerHTML = '<span class="dot"></span>'.repeat(4);
     const dots = [...$('calDots').children];
     for (let i = 0; i < LEAD + TAPS; i++) {
       const t = t0 + i * BEAT;
       r.click(t, i % 4 === 0);
-      r.at(t, () => dots.forEach((d, j) => d.classList.toggle('on', j === i % 4)));
+      if (i < LEAD) rawAt(t, () => dots.forEach((d, j) => d.classList.toggle('on', j === i % 4)));
       if (i >= LEAD) clicks.push(t);
     }
+    rawAt(t0 + LEAD * BEAT, () => dots.forEach(d => d.classList.remove('on')));
     $('calMsg').innerHTML = 'Listen for 4 clicks, then tap <kbd>Space</kbd> exactly on each of the next 8.';
-    cal = { taps: [], clicks };
-    r.at(t0 + (LEAD + TAPS) * BEAT, () => {
-      // How far behind the clicks your taps landed, measured the way the app hears them.
+    cal = { r, taps: [], clicks };
+    rawAt(t0 + (LEAD + TAPS) * BEAT + 0.5, () => {
+      // Measure absolute residual delay from raw hardware output so re-calibrating never drifts.
       const offs = [];
       for (const tap of cal.taps) {
         const near = clicks.reduce((a, c) => (Math.abs(c - tap) < Math.abs(a - tap) ? c : a));
-        if (Math.abs(near - tap) < 0.3) offs.push(tap - near);
+        if (Math.abs(near - tap) < 0.35) offs.push(tap - near);
       }
       dots.forEach(d => d.classList.remove('on'));
       cal = null;
       if (offs.length < 5) { $('calMsg').textContent = 'Not enough taps landed near the clicks — try again.'; return; }
       offs.sort((a, b) => a - b);
-      const ms = Math.max(-100, Math.min(400, Math.round(offs[offs.length >> 1] * 100) * 10));
+      const med = offs[offs.length >> 1];
+      const devs = offs.map(o => Math.abs(o - med)).sort((a, b) => a - b);
+      const madMs = Math.round(devs[devs.length >> 1] * 1000);
+      const ms = Math.max(-100, Math.min(400, Math.round(med * 1000)));
       S.latencyMs = ms;
       S.audioCalibrated = true;
       $('setLatency').value = ms;
       save();
-      $('calMsg').textContent = `Done — offset set to ${ms} ms.` + (ms > 80 ? ' (Bluetooth headphones? Wired ones are much tighter.)' : '');
+      $('calMsg').textContent = `Done — offset set to ${ms} ms (±${madMs} ms).` + (ms > 80 ? ' (Bluetooth headphones? Wired ones are much tighter.)' : '');
     });
   });
   dlg.addEventListener('keydown', e => {
     if (cal && !e.repeat && (e.key === ' ' || TP.VALVE_KEYS[e.key.toLowerCase()])) {
       e.preventDefault();
-      cal.taps.push(TP.heardTime(e.timeStamp));
+      cal.taps.push(TP.rawHeardTime(e.timeStamp));
+      $('calMsg').textContent = `Listening… (${Math.min(cal.taps.length, cal.clicks.length)} / ${cal.clicks.length} taps)`;
       return;
     }
   }, true);
-  dlg.addEventListener('close', () => { $('calBox').hidden = true; });
+  dlg.addEventListener('close', () => {
+    if (cal) { cal.r.stop(); cal = null; }
+    $('calBox').hidden = true;
+  });
 
   // ---------- the mic: level meter, and its delay measured by playing on clicks ----------
   // The mic only stays on after Settings if you're answering with it or in the Tuner.
@@ -298,8 +315,9 @@
       if (i >= LEAD) clicks.push(t);
     }
     $('micCalMsg').innerHTML = '<b>Headphones on</b> (so the mic doesn’t hear the clicks). Listen to 4 clicks, then play a short, tongued note exactly on each of the next 8 — any note.';
-    micCal = { readings: [] };
+    micCal = { r, readings: [] };
     r.at(t0 + (LEAD + NOTES) * BEAT + 0.4, () => {
+      if (!micCal) return;
       const rs = micCal.readings;
       micCal = null;
       dots.forEach(d => d.classList.remove('on'));
@@ -325,6 +343,7 @@
   });
   TP.mic.on(r => { if (micCal) micCal.readings.push(r); });
   dlg.addEventListener('close', () => {
+    if (micCal) { micCal.r.stop(); micCal = null; }
     $('micCalBox').hidden = true;
     if ($('micTestBtn').dataset.mine) { delete $('micTestBtn').dataset.mine; $('micTestBtn').textContent = 'Test mic'; if (!micStillNeeded()) TP.mic.stop(); }
     $('micMeter').style.transform = 'scaleX(0)';

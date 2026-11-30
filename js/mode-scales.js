@@ -161,7 +161,7 @@
     if (!$('panel-scales').hidden) {
       const n = !finished && S.scaleMode === 'step' && S.input !== 'mic' && run[idx];
       const isOpen = n && FINGERINGS[n.midi] && FINGERINGS[n.midi][0] === '';
-      TP.setOpenCue(isOpen ? 'Open — press Space' : '');
+      TP.setOpenCue(isOpen ? '0 — press Space' : '');
     }
     for (let i = 0; i < scLayout.notes.length; i++) {
       const want = i === idx && showCursor ? 'current' : (states[i] || '');
@@ -377,7 +377,7 @@
     if (S.scaleLoop) {
       if (clean) { setTempo(S.scaleTempo + 4); msg += ` Next: ${S.scaleTempo} bpm.`; }
       say(msg, clean ? 'good' : '');
-      f.run.at(TP.audio().currentTime + 2, () => { if (flow === f) startFlow(); });
+      f.run.at(TP.heardTime() + 2, () => { if (flow === f) startFlow(); });
       return;
     }
     say(msg + '. Space to go again.', clean ? 'good' : '');

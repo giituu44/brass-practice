@@ -100,6 +100,8 @@
   eq('BB♭ tuba: F1 is 4 or 13', FINGERINGS[29], ['4', '13']);
   eq('BB♭ tuba: B♭0 pedal is open', FINGERINGS[22], ['']);
   eq('BB♭ tuba: F4 is open', FINGERINGS[65], ['']);
+  eq('Open fingering formats as 0', TP.fmtFingering(''), '0');
+  eq('Valve fingering formats unchanged', TP.fmtFingering('13'), '13');
   check('Any valid fingering is accepted', TP.checkFingering(29, '13').ok);
   // Valve combinations on an ideal non-compensating horn: the textbook sharpness.
   TP.S.compensating = false;
@@ -243,6 +245,116 @@
     check('A scoop starts flat and settles late', scoop && scoop.from <= -30 && scoop.settle >= 0.1, JSON.stringify(scoop));
     const s = TP.mic.attackSummary([clean, scoop]);
     check('…and the summary counts one scoop', s && s.n === 2 && s.scoops === 1, JSON.stringify(s));
+  }
+
+  section('Sample sustain looping');
+  {
+    const sRate = 44100;
+    const synth = (sec, fHz, env) => {
+      const x = new Float32Array(Math.round(sec * sRate));
+      for (let i = 0; i < x.length; i++) {
+        const ph = 2 * Math.PI * fHz * i / sRate;
+        x[i] = 0.25 * env(i / sRate) * (Math.sin(ph) + 0.5 * Math.sin(2 * ph) + 0.3 * Math.sin(3 * ph));
+      }
+      return x;
+    };
+    const segRms = (arr, a, b) => {
+      let s = 0;
+      for (let i = a; i < b; i++) s += arr[i] * arr[i];
+      return Math.sqrt(s / Math.max(1, b - a));
+    };
+
+    const shortEnv = t => t < 0.08 ? t / 0.08 : t > 0.80 ? Math.max(0, (1.0 - t) / 0.20) : 1;
+    const sig1 = synth(1.0, 58.27, shortEnv);
+    const loop1 = TP.findSampleLoop(sig1, sRate, 58.27);
+    check('Short sample finds sustain loop before tail fade', !!loop1 && loop1.usableEnd < 0.85 && loop1.corr > 0.9,
+      loop1 ? `usableEnd=${loop1.usableEnd.toFixed(2)}s corr=${loop1.corr.toFixed(3)}` : 'null');
+    if (loop1) {
+      const out1 = TP.renderSampleLoop(sig1, loop1);
+      eq('Rendered loop buffer is truncated at loop end', out1.length, loop1.L1);
+      let maxStep = 0;
+      for (let i = loop1.L0; i < loop1.L0 + 2000; i++) maxStep = Math.max(maxStep, Math.abs(sig1[i + 1] - sig1[i]));
+      const seamJump = Math.abs(out1[loop1.L1 - 1] - out1[loop1.L0]);
+      check('Loop seam has no click discontinuity', seamJump <= maxStep * 1.15,
+        `seam=${seamJump.toFixed(5)} step=${maxStep.toFixed(5)}`);
+      const rBody = segRms(out1, loop1.L1 - 2 * loop1.F, loop1.L1 - loop1.F);
+      const rFade = segRms(out1, loop1.L1 - loop1.F, loop1.L1);
+      const dbErr = Math.abs(20 * Math.log10((rFade + 1e-9) / (rBody + 1e-9)));
+      check('Crossfade region stays within ±1 dB of loop body', dbErr <= 1.0, `${dbErr.toFixed(2)} dB`);
+    }
+
+    const decayEnv = t => t < 0.08 ? t / 0.08 : t > 2.15 ? Math.max(0, 0.65 * (2.4 - t) / 0.25) : 1 - 0.35 * (t - 0.08) / 2.07;
+    const sig2 = synth(2.4, 116.54, decayEnv);
+    const loop2 = TP.findSampleLoop(sig2, sRate, 116.54);
+    check('Decaying sample finds phase-locked loop', !!loop2 && loop2.corr > 0.9, loop2 ? `corr=${loop2.corr.toFixed(3)}` : 'null');
+    if (loop2) {
+      const out2 = TP.renderSampleLoop(sig2, loop2);
+      const rPre = segRms(out2, loop2.L1 - loop2.F, loop2.L1);
+      const rPost = segRms(out2, loop2.L0, loop2.L0 + loop2.F);
+      const dbWrap = Math.abs(20 * Math.log10((rPre + 1e-9) / (rPost + 1e-9)));
+      check('Decaying sample levels loop seam within ±1.2 dB', dbWrap <= 1.2, `${dbWrap.toFixed(2)} dB`);
+    }
+
+    eq('Silent buffer returns null loop', TP.findSampleLoop(new Float32Array(sRate), sRate, 110), null);
+    eq('Too-short buffer returns null loop', TP.findSampleLoop(new Float32Array(Math.floor(sRate * 0.3)), sRate, 110), null);
+  }
+
+  section('Timing & calibration');
+  {
+    // 1) Calibrated clock: heardTime and inputTime both include S.latencyMs, rawHeardTime does not.
+    const prevLat = TP.S.latencyMs, prevTiming = TP.S.timing;
+    TP.S.latencyMs = 150;
+    const p = performance.now();
+    check('heardTime shifts rawHeardTime by S.latencyMs', Math.abs((TP.rawHeardTime(p) - TP.heardTime(p)) - 0.15) < 0.002);
+    check('inputTime and heardTime use the same calibrated clock', Math.abs(TP.heardTime(p) - TP.inputTime(p)) < 0.001);
+    check('Invalid timestamp (0) falls back to live clock', Math.abs(TP.rawHeardTime(0) - TP.rawHeardTime(performance.now())) < 0.05);
+
+    // 2) Sample onset detection trims dead silence and measures remaining brass attack lead.
+    const sRate = 44100;
+    const sigPad = new Float32Array(Math.round(0.5 * sRate));
+    for (let i = Math.round(0.06 * sRate); i < sigPad.length; i++) {
+      const t = i / sRate - 0.06;
+      const env = t < 0.03 ? t / 0.03 : 1;
+      sigPad[i] = 0.5 * env * Math.sin(2 * Math.PI * 116.54 * t);
+    }
+    const oPad = TP.measureSampleOnset(sigPad, sRate);
+    check('Sample onset detects leading silence trim (~50-60 ms)', oPad.trim >= 0.048 && oPad.trim <= 0.060,
+      `trim=${(oPad.trim * 1000).toFixed(1)}ms`);
+    check('Sample onset measures attack lead past trim', oPad.lead >= 0.010 && oPad.lead <= 0.045,
+      `lead=${(oPad.lead * 1000).toFixed(1)}ms`);
+    const sigFast = new Float32Array(Math.round(0.3 * sRate));
+    for (let i = 0; i < sigFast.length; i++) sigFast[i] = 0.5 * Math.sin(2 * Math.PI * 116.54 * i / sRate);
+    eq('Instant-onset tone needs zero silence trim', TP.measureSampleOnset(sigFast, sRate).trim, 0);
+
+    // 3) judgeBeat handles early switch-away, near-beat landing, late landing, and brief pass-throughs.
+    TP.S.latencyMs = 0;
+    TP.S.timing = 'normal';
+    const base = performance.now() + 200;
+    TP.held.clear(); TP.touched.clear(); TP.clearLatched();
+    TP.renderValves(base + 50);
+
+    TP.held.add('4'); TP.renderValves(base + 200);
+    const t1 = TP.heardTime(base + 300);
+    TP.held.delete('4'); TP.held.add('1'); TP.renderValves(base + 380);
+    eq('Holding right fingering on the beat then switching early is perfect', TP.judgeBeat(t1, 29, 0.2).grade, 'perfect');
+
+    const t2 = TP.heardTime(base + 700);
+    TP.held.delete('1'); TP.held.add('4'); TP.renderValves(base + 740);
+    eq('Landing on right fingering 40 ms after beat is perfect', TP.judgeBeat(t2, 29, 0.2).grade, 'perfect');
+
+    const t3 = TP.heardTime(base + 1100);
+    TP.held.delete('4'); TP.renderValves(base + 1220);
+    eq('Landing on right fingering 120 ms after beat is late', TP.judgeBeat(t3, 65, 0.2).grade, 'late');
+
+    const t4 = TP.heardTime(base + 1500);
+    TP.held.add('4'); TP.renderValves(base + 1510);
+    TP.held.delete('4'); TP.held.add('1'); TP.held.add('2'); TP.renderValves(base + 1520);
+    eq('Brief 10 ms pass-through onto target fingering is still miss', TP.judgeBeat(t4, 29, 0.2).grade, 'miss');
+
+    TP.held.clear();
+    TP.renderValves(base + 1600);
+    TP.S.latencyMs = prevLat;
+    TP.S.timing = prevTiming;
   }
 
   function summary() {

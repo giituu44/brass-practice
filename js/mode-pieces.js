@@ -35,7 +35,7 @@
     }
     const sl = /^slur:([^:]*):(\w+)$/.exec(id || '');
     if (sl) {
-      const f = sl[1] === 'open' ? '' : sl[1];
+      const f = (sl[1] === 'open' || sl[1] === '0') ? '' : sl[1];
       if (partialsFor(f).length < 2) return null;
       return { id, title: `Lip slurs on ${TP.fmtFingering(f)} — ${SLUR_PATTERNS[sl[2]] || sl[2]}`, level: 2, cat: 'Lip slurs',
         piece: slurPiece(f, sl[2]), slur: true, mic: true,
@@ -862,7 +862,7 @@
     const ctx = TP.audio(), t = pt.take;
     // Where this passage starts in the recording — plus the delays it was recorded with
     // (out through the speakers, back in through the mic), so it lands with the click.
-    const fix = (ctx.outputLatency || ctx.baseLatency || 0) + (S.micLatencyMs || 0) / 1000;
+    const fix = (ctx.outputLatency || ctx.baseLatency || 0) + (S.latencyMs || 0) / 1000 + (S.micLatencyMs || 0) / 1000;
     let pos = t.lead + (sel.startT - t.startT) * t.spt + fix, when = tStart;
     if (pos < 0) { when -= pos; pos = 0; }
     const src = ctx.createBufferSource(), g = ctx.createGain();
@@ -1323,6 +1323,7 @@
   function startWait(sel) {
     TP.logValves();
     const queue = sel.notes.filter(n => gradable(n.midi));
+    TP.preload(queue.map(n => n.midi));
     running = { kind: 'wait', queue, k: 0, mistakes: 0, hadValves: false, acceptedAt: TP.mic.active ? TP.heardTime() : 0, startedAt: performance.now() };
     $('pcScore').classList.toggle('smooth-step', scrolling());
     TP.setSubmitLabel('Check');
@@ -1351,15 +1352,15 @@
     view.setCurrent(n.i, !scrolling());
     if (scrolling()) placeAt(n.start); else view.playhead(n.start);
     const isOpen = FINGERINGS[n.midi] && FINGERINGS[n.midi][0] === '';
-    if (!usingMic() && isOpen) TP.setOpenCue(w.hadValves ? 'Open — release valves or Space' : 'Open — press Space');
+    if (!usingMic() && isOpen) TP.setOpenCue(w.hadValves ? '0 — release valves or Space' : '0 — press Space');
     else TP.setOpenCue('');
-    say(usingMic() ? 'Play the highlighted note.' : 'Finger the highlighted note' + (isOpen ? ' (open: press Space)' : ''));
+    say(usingMic() ? 'Play the highlighted note.' : 'Finger the highlighted note' + (isOpen ? ' (0: press Space)' : ''));
   }
   function waitAccept() {
     const w = running;
     const n = w.queue[w.k];
     mark(n, 'good');
-    if (S.sound && !usingMic()) TP.playSolo(n.midi, Math.min(1, n.dur * 60 / S.pieceBpm / SC.TPQ + 0.1));
+    if (S.sound && !usingMic()) TP.playSolo(n.midi, Math.max(0.35, Math.min(4, n.dur * 60 / S.pieceBpm / SC.TPQ)));
     TP.activity();
     w.k++;
     TP.setValvesLocking(false);
@@ -1396,11 +1397,11 @@
     if (!n || !TP.checkFingering(n.midi, f).ok) return;
     if (f === '') {
       if (!running.hadValves) return;
-      waitTimer = setTimeout(() => { if (running && running.kind === 'wait' && TP.fingering() === '') { TP.markAnswer(''); waitAccept(); } }, 180);
+      waitTimer = setTimeout(() => { if (running && running.kind === 'wait' && TP.fingering() === '') { TP.markAnswer(''); waitAccept(); } }, 120);
       return;
     }
     TP.setValvesLocking(true);
-    waitTimer = setTimeout(() => { if (running && running.kind === 'wait' && TP.fingering() === f) { TP.setValvesLocking(false); TP.markAnswer(''); waitAccept(); } }, 120);
+    waitTimer = setTimeout(() => { if (running && running.kind === 'wait' && TP.fingering() === f) { TP.setValvesLocking(false); TP.markAnswer(''); waitAccept(); } }, 75);
   });
   TP.mic.on(r => {
     if (!running || running.kind !== 'wait' || !usingMic()) return;

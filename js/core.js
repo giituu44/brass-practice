@@ -331,7 +331,7 @@ const TP = (() => {
     const added = [...f].reduce((a, v) => a + (2 ** (VALVE_SEMIS[v] / 12) - 1), 0);
     return Math.round(1200 * Math.log2(2 ** (semis / 12) / (1 + added)));
   }
-  const fmtFingering = f => (f === '' ? 'open' : inst.kind === 'slide' ? 'pos ' + f : f);
+  const fmtFingering = f => (f === '' ? '0' : inst.kind === 'slide' ? 'pos ' + f : f);
 
   function checkFingering(midi, ans) {
     const valid = FINGERINGS[midi];
@@ -501,33 +501,40 @@ const TP = (() => {
   // The sound actually used: your choice if it suits this instrument, else its first.
   const tone = () => (S.tone === 'synth' || inst.sounds.includes(S.tone) ? S.tone : inst.sounds[0]);
   const decoded = {};
+  const decodedBuf = {};
   let actx = null;
 
   function audio() {
-    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
     if (actx.state === 'suspended') actx.resume();
     return actx;
   }
 
-  // Map a performance.now() time to the audio-clock time being heard at that
-  // moment, so taps and visual playheads stay smooth despite output-timestamp jitter.
+  // Map a performance.now() time to the audio-clock time leaving the device
+  // (`rawHeardTime`), and what actually reaches your ears (`heardTime`),
+  // compensating for the calibrated audio offset in S.latencyMs.
   let clockOffset = null, lastClockAt = 0;
-  function heardTime(perf = performance.now()) {
+  function rawHeardTime(perf = performance.now()) {
     const ctx = audio();
     const nowPerf = performance.now();
+    const p = (typeof perf === 'number' && perf > 0 && Math.abs(perf - nowPerf) < 5000) ? perf : nowPerf;
     const ts = ctx.getOutputTimestamp ? ctx.getOutputTimestamp() : null;
-    const rawOffset = ts && ts.performanceTime > 0 && ts.contextTime >= 0
-      ? ts.contextTime - ts.performanceTime / 1000
-      : ctx.currentTime - (ctx.outputLatency || ctx.baseLatency || 0) - nowPerf / 1000;
-    if (clockOffset === null || ctx.state !== 'running' || Math.abs(rawOffset - clockOffset) > 0.12) {
+    let rawOffset = ctx.currentTime - (ctx.outputLatency || ctx.baseLatency || 0) - nowPerf / 1000;
+    if (ts && ts.performanceTime > 0 && ts.contextTime > 0) {
+      const tsOffset = ts.contextTime - ts.performanceTime / 1000;
+      const impliedLag = ctx.currentTime - (tsOffset + nowPerf / 1000);
+      if (impliedLag >= -0.05 && impliedLag <= 0.5) rawOffset = tsOffset;
+    }
+    if (clockOffset === null || ctx.state !== 'running' || Math.abs(rawOffset - clockOffset) > 0.08) {
       clockOffset = rawOffset;
       lastClockAt = nowPerf;
     } else if (nowPerf - lastClockAt >= 12) {
       clockOffset = clockOffset * 0.94 + rawOffset * 0.06;
       lastClockAt = nowPerf;
     }
-    return clockOffset + perf / 1000;
+    return clockOffset + p / 1000;
   }
+  const heardTime = (perf = performance.now()) => rawHeardTime(perf) - (S.latencyMs || 0) / 1000;
 
   const sampleKey = midi => {
     const [letter, acc] = FLATS[midi % 12];
@@ -542,18 +549,23 @@ const TP = (() => {
     if (!set) return null;
     for (const d of [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5]) {
       const key = sampleKey(midi + d);
-      if (set[key]) return { key, rate: Math.pow(2, -d / 12) };
+      if (set[key]) return { key, rate: Math.pow(2, -d / 12), midi: midi + d };
     }
     return null;
   }
 
-  function decodeSample(key) {
-    const id = tone() + ':' + key;
+  function decodeSample(key, setName = tone()) {
+    const id = setName + ':' + key;
     if (!decoded[id]) {
-      const bin = atob(currentSet()[key].split(',')[1]);
+      const set = loadedSet(setName);
+      const bin = atob(set[key].split(',')[1]);
       const bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      decoded[id] = audio().decodeAudioData(bytes.buffer);
+      decoded[id] = audio().decodeAudioData(bytes.buffer).then(buf => {
+        decodedBuf[id] = buf;
+        getSampleOnset(id, buf);
+        return buf;
+      });
     }
     return decoded[id];
   }
@@ -562,10 +574,13 @@ const TP = (() => {
   function preload(midis) {
     return loadSet().then(() => {
       if (!actx) return null;
-      const jobs = [];
+      const setName = tone(), seen = new Set(), jobs = [];
       for (const m of midis) {
-        const s = findSample(m);
-        if (s) jobs.push(decodeSample(s.key).catch(() => {}));
+        const s = findSample(m - inst.transpose);
+        if (s && !seen.has(s.key)) {
+          seen.add(s.key);
+          jobs.push(decodeSample(s.key, setName).catch(() => {}));
+        }
       }
       return Promise.all(jobs);
     });
@@ -583,10 +598,19 @@ const TP = (() => {
     try {
       const ctx = audio();
       if (gate) api.outputUntil = Math.max(api.outputUntil, Math.max(at, ctx.currentTime) + dur);
+      const setName = tone();
       const s = findSample(midi);
       if (s) {
-        return decodeSample(s.key).then(
-          buf => playBuffer(buf, s.rate * (S.a4 || 440) / 440 * 2 ** (-(((SAMPLE_CENTS[tone()] || {})[s.key]) || 0) / 1200), dur, Math.max(at, ctx.currentTime), vol),
+        const id = setName + ':' + s.key;
+        const sampleHz = 440 * Math.pow(2, (s.midi - 69) / 12);
+        const rate = s.rate * (S.a4 || 440) / 440 * 2 ** (-(((SAMPLE_CENTS[setName] || {})[s.key]) || 0) / 1200);
+        const t = Math.max(at, ctx.currentTime);
+        const scheduled = at > 0 && at > ctx.currentTime + 0.005;
+        if (decodedBuf[id]) {
+          return Promise.resolve(playBuffer(decodedBuf[id], rate, dur, t, vol, id, sampleHz, setName, scheduled));
+        }
+        return decodeSample(s.key, setName).then(
+          buf => playBuffer(buf, rate, dur, Math.max(at, ctx.currentTime), vol, id, sampleHz, setName, at > 0 && at > ctx.currentTime + 0.005),
           () => playSynth(midi, dur, at, vol));
       }
       return Promise.resolve(playSynth(midi, dur, at, vol));
@@ -606,23 +630,253 @@ const TP = (() => {
     });
   }
 
-  function playBuffer(buf, rate, dur, t, vol = 1) {
+  // Measure leading dead silence / MP3 encoder padding (trim, s) and remaining
+  // brass attack swell to speech center (lead, s) so notes lock onto the beat.
+  function measureSampleOnset(ch, sr) {
+    const n = ch ? ch.length : 0;
+    if (!sr || n < 64) return { trim: 0, lead: 0 };
+    const win = Math.max(32, Math.floor(sr * 0.005));
+    const hop = Math.max(16, Math.floor(sr * 0.001));
+    const limit = Math.min(n - win, Math.floor(sr * 1.2));
+    if (limit <= 0) return { trim: 0, lead: 0 };
+    const rms = [];
+    let peak = 0;
+    for (let i = 0; i < limit; i += hop) {
+      let s = 0, c = 0;
+      for (let j = i; j < i + win; j += 2) { const v = ch[j]; s += v * v; c++; }
+      const r = Math.sqrt(s / c);
+      rms.push(r);
+      if (r > peak) peak = r;
+    }
+    if (peak < 1e-4) return { trim: 0, lead: 0 };
+    let iStart = 0;
+    while (iStart < rms.length && rms[iStart] < 0.06 * peak) iStart++;
+    const trim = Math.max(0, (iStart * hop) / sr - 0.006);
+    let iBeat = iStart;
+    while (iBeat < rms.length && rms[iBeat] < 0.40 * peak) iBeat++;
+    const lead = Math.max(0, Math.min(0.065, (iBeat * hop) / sr - trim));
+    return { trim, lead };
+  }
+  const onsetCache = {};
+  function getSampleOnset(id, buf) {
+    if (id in onsetCache) return onsetCache[id];
+    return (onsetCache[id] = measureSampleOnset(buf.getChannelData(0), buf.sampleRate));
+  }
+
+  // Locate a phase-aligned sustain loop region before the sample's trailing fade-out.
+  function findSampleLoop(ch, sr, approxHz) {
+    const n = ch ? ch.length : 0;
+    if (!sr || n < sr * 0.45) return null;
+    const win = Math.max(64, Math.floor(sr * 0.02));
+    const hop = Math.max(32, Math.floor(sr * 0.01));
+    const rms = [];
+    for (let i = 0; i <= n - win; i += hop) {
+      let s = 0, c = 0;
+      for (let j = i; j < i + win; j += 2) { const v = ch[j]; s += v * v; c++; }
+      rms.push(Math.sqrt(s / c));
+    }
+    if (!rms.length) return null;
+    let peak = 0;
+    for (let i = 0; i < rms.length; i++) if (rms[i] > peak) peak = rms[i];
+    if (peak < 1e-4) return null;
+
+    let a0 = -1, a1 = -1, activeCount = 0;
+    for (let i = 0; i < rms.length; i++) {
+      if (rms[i] >= 0.35 * peak) {
+        if (a0 < 0) a0 = i;
+        a1 = i;
+        activeCount++;
+      }
+    }
+    if (activeCount < 20) return null;
+
+    const marginEnd = Math.min(0.22, (n / sr) * 0.14);
+    const endLimit = Math.min(n - Math.floor(sr * marginEnd), (a1 + 1) * hop);
+    let sustainEndFrame = Math.min(rms.length - 1, Math.floor(endLimit / hop));
+    while (sustainEndFrame > a0 + 10 && rms[sustainEndFrame] < 0.50 * peak) sustainEndFrame--;
+    let sustainEnd = Math.max(0, sustainEndFrame * hop - Math.floor(sr * 0.06));
+
+    let firstStrong = a0;
+    while (firstStrong < sustainEndFrame && rms[firstStrong] < 0.55 * peak) firstStrong++;
+    if (sustainEnd - firstStrong * hop < sr * 0.32) {
+      firstStrong = a0;
+      while (firstStrong < sustainEndFrame && rms[firstStrong] < 0.45 * peak) firstStrong++;
+    }
+
+    const period = sr / Math.max(25, Math.min(2000, approxHz || 110));
+    let F = Math.round(Math.max(sr * 0.045, Math.min(sr * 0.09, period * 4.0)));
+    const attackSkip = Math.max(F + Math.floor(sr * 0.03), Math.min(Math.floor(sr * 0.28), Math.floor((sustainEnd - firstStrong * hop) * 0.20)));
+    let sustainStart = firstStrong * hop + attackSkip;
+    let avail = sustainEnd - sustainStart;
+    if (avail < sr * 0.22) {
+      F = Math.min(F, Math.floor(sr * 0.055));
+      sustainStart = firstStrong * hop + F + Math.floor(sr * 0.02);
+      sustainEnd = Math.min(n - Math.floor(sr * 0.12), sustainEndFrame * hop);
+      avail = sustainEnd - sustainStart;
+      if (avail < sr * 0.16) return null;
+    }
+    F = Math.min(F, Math.floor(avail * 0.30), Math.max(Math.floor(sr * 0.025), sustainStart - firstStrong * hop));
+    if (sustainStart < F || F < sr * 0.02) return null;
+
+    const targetMin = Math.max(Math.floor(sr * 0.22), Math.min(Math.floor(sr * 0.45), Math.floor(avail * 0.45)));
+    const targetMax = Math.min(avail, Math.max(targetMin + Math.floor(sr * 0.05), Math.floor(sr * 0.90)));
+    const rmsAt = pos => rms[Math.max(0, Math.min(rms.length - 1, Math.floor(pos / hop)))];
+    const step = Math.max(Math.floor(sr * 0.04), Math.floor(avail / 12));
+    const cands = [];
+    for (let L1c = sustainEnd; L1c >= Math.max(sustainStart + targetMin, sustainEnd - Math.floor(sr * 0.35)); L1c -= step) {
+      const loL0 = Math.max(sustainStart, L1c - targetMax);
+      const hiL0 = Math.min(sustainEnd - targetMin, L1c - targetMin);
+      for (let L0c = loL0; L0c <= hiL0; L0c += step) {
+        const r0 = rmsAt(L0c), r0p = rmsAt(L0c - (F >> 1));
+        const r1 = rmsAt(L1c), r1p = rmsAt(L1c - (F >> 1));
+        if (Math.min(r0, r0p, r1, r1p) < 0.35 * peak) continue;
+        const ratio = Math.min(r0, r1) / Math.max(r0, r1);
+        const local0 = Math.min(r0, r0p) / Math.max(r0, r0p);
+        const local1 = Math.min(r1, r1p) / Math.max(r1, r1p);
+        const score = ratio + 0.5 * (local0 + local1) + ((L1c - L0c) / sr) * 0.35 + ((r0 + r1) / (2 * peak)) * 0.3;
+        cands.push({ score, l0: L0c, l1: L1c });
+      }
+    }
+    cands.sort((a, b) => b.score - a.score);
+    const picked = [];
+    for (const c of cands) {
+      if (picked.every(p => Math.abs(c.l0 - p.l0) > sr * 0.06 || Math.abs(c.l1 - p.l1) > sr * 0.06)) {
+        picked.push(c);
+        if (picked.length >= 4) break;
+      }
+    }
+    if (!picked.length) picked.push({ score: 0, l0: sustainStart, l1: sustainEnd });
+
+    const searchRad = Math.ceil(period * 1.15);
+    const stride = Math.max(1, Math.floor(sr / 11025));
+    const coarseStep = Math.max(1, Math.floor(period / 32));
+    let bestOverall = null;
+    for (const cand of picked) {
+      const L0 = cand.l0;
+      const loL1 = Math.max(L0 + Math.max(F + 64, Math.floor(sr * 0.16)), cand.l1 - searchRad);
+      const hiL1 = Math.min(n - 64, cand.l1 + searchRad);
+      if (loL1 > hiL1) continue;
+      let ea = 0;
+      for (let k = 0; k < F; k += stride) { const v = ch[L0 - F + k]; ea += v * v; }
+      if (ea < 1e-12) continue;
+      let bestL1 = cand.l1, bestCorr = -2;
+      for (let L1 = loL1; L1 <= hiL1; L1 += coarseStep) {
+        let dot = 0, eb = 0;
+        const a0i = L0 - F, b0i = L1 - F;
+        for (let k = 0; k < F; k += stride) {
+          const va = ch[a0i + k], vb = ch[b0i + k];
+          dot += va * vb; eb += vb * vb;
+        }
+        if (eb > 1e-12) {
+          const cr = dot / Math.sqrt(ea * eb);
+          if (cr > bestCorr) { bestCorr = cr; bestL1 = L1; }
+        }
+      }
+      if (!bestOverall || bestCorr > bestOverall.corr) bestOverall = { corr: bestCorr, L0, bestL1, loL1, hiL1 };
+    }
+    if (!bestOverall) return null;
+
+    const { L0, loL1, hiL1 } = bestOverall;
+    let bestL1 = bestOverall.bestL1;
+    const refLo = Math.max(loL1, bestL1 - coarseStep * 2);
+    const refHi = Math.min(hiL1, bestL1 + coarseStep * 2);
+    let eaHalf = 0;
+    for (let k = 0; k < F; k += 2) { const v = ch[L0 - F + k]; eaHalf += v * v; }
+    if (eaHalf > 1e-12) {
+      let bestCorr = -2;
+      for (let L1 = refLo; L1 <= refHi; L1++) {
+        let dot = 0, eb = 0;
+        const a0i = L0 - F, b0i = L1 - F;
+        for (let k = 0; k < F; k += 2) {
+          const va = ch[a0i + k], vb = ch[b0i + k];
+          dot += va * vb; eb += vb * vb;
+        }
+        if (eb > 1e-12) {
+          const cr = dot / Math.sqrt(eaHalf * eb);
+          if (cr > bestCorr) { bestCorr = cr; bestL1 = L1; }
+        }
+      }
+    }
+
+    let ea = 0, eb = 0, dot = 0;
+    for (let k = 0; k < F; k++) {
+      const va = ch[L0 - F + k], vb = ch[bestL1 - F + k];
+      ea += va * va; eb += vb * vb; dot += va * vb;
+    }
+    if (ea < 1e-12 || eb < 1e-12) return null;
+    const corr = dot / Math.sqrt(ea * eb);
+    const rmsRatio = Math.max(0.7, Math.min(1.45, Math.sqrt(ea / eb)));
+    return { L0, L1: bestL1, F, corr, rmsRatio, usableEnd: Math.min(sustainEnd, bestL1) / sr };
+  }
+
+  // Bake a click-free crossfaded loop into a copy truncated at loop.L1.
+  function renderSampleLoop(ch, loop) {
+    const { L0, L1, F, corr, rmsRatio } = loop;
+    const out = new Float32Array(L1);
+    out.set(ch.subarray(0, L0));
+    const body = L1 - L0 - F;
+    for (let i = 0; i < body; i++) {
+      const u = 0.5 - 0.5 * Math.cos(Math.PI * i / Math.max(1, body));
+      out[L0 + i] = ch[L0 + i] * (1 + (rmsRatio - 1) * u);
+    }
+    const cPos = Math.max(0, Math.min(1, corr));
+    for (let k = 0; k < F; k++) {
+      const w = 0.5 - 0.5 * Math.cos(Math.PI * (k + 0.5) / F);
+      const a0 = 1 - w, b0 = w;
+      const norm = 1 / Math.sqrt(a0 * a0 + b0 * b0 + 2 * cPos * a0 * b0);
+      out[L1 - F + k] = (a0 * norm) * (ch[L1 - F + k] * rmsRatio) + (b0 * norm) * ch[L0 - F + k];
+    }
+    return out;
+  }
+
+  const loopCache = {};
+  function getLoopBuffer(id, buf, approxHz) {
+    if (id in loopCache) return loopCache[id];
+    const loop = findSampleLoop(buf.getChannelData(0), buf.sampleRate, approxHz);
+    if (!loop) return (loopCache[id] = null);
+    const lb = actx.createBuffer(buf.numberOfChannels, loop.L1, buf.sampleRate);
+    for (let c = 0; c < buf.numberOfChannels; c++) {
+      lb.getChannelData(c).set(renderSampleLoop(buf.getChannelData(c), loop));
+    }
+    return (loopCache[id] = { buffer: lb, start: loop.L0 / buf.sampleRate, end: loop.L1 / buf.sampleRate, usableEnd: loop.usableEnd });
+  }
+
+  function playBuffer(buf, rate, dur, t, vol = 1, id = '', sampleHz = 0, setName = tone(), scheduled = false) {
     const src = actx.createBufferSource();
-    src.buffer = buf;
+    const onset = id ? getSampleOnset(id, buf) : null;
+    const rawOffset = onset ? onset.trim : 0;
+    const leadShift = scheduled && onset ? onset.lead / rate : 0;
+    const startAt = Math.max(actx.currentTime, t - leadShift);
+    const endAt = Math.max(startAt + 0.02, t + dur);
+    const playDur = endAt - startAt;
+    const useLoop = id && (buf.duration - rawOffset <= 0.6 || playDur > (buf.duration - rawOffset - 0.38) / rate);
+    const loop = useLoop ? getLoopBuffer(id, buf, sampleHz) : null;
+    const looping = !!(loop && playDur > (loop.usableEnd - rawOffset) / rate);
+    let startOffset;
+    if (looping) {
+      src.buffer = loop.buffer;
+      src.loop = true;
+      src.loopStart = loop.start;
+      src.loopEnd = loop.end;
+      startOffset = Math.min(rawOffset, Math.max(0, loop.start - 0.01));
+    } else {
+      src.buffer = buf;
+      startOffset = Math.min(rawOffset, Math.max(0, buf.duration - 0.05));
+    }
     src.playbackRate.value = rate;
     const g = actx.createGain();
-    const level = (SET_GAIN[tone()] || 1) * vol;
-    const attack = Math.min(0.004, dur * 0.1);
+    const level = (SET_GAIN[setName] || 1) * vol;
+    const attack = Math.min(0.004, playDur * 0.1);
     const release = Math.min(0.25, dur * 0.4);
-    const fadeStart = Math.max(t + attack, t + dur - release);
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(level, t + attack);
+    const fadeStart = Math.max(startAt + attack, endAt - release);
+    g.gain.setValueAtTime(0.0001, startAt);
+    g.gain.linearRampToValueAtTime(level, startAt + attack);
     g.gain.setValueAtTime(level, fadeStart);
-    g.gain.linearRampToValueAtTime(0.0001, Math.max(fadeStart + 0.005, t + dur));
+    g.gain.linearRampToValueAtTime(0.0001, Math.max(fadeStart + 0.005, endAt));
     src.connect(g);
     g.connect(actx.destination);
-    src.start(t);
-    src.stop(t + dur + 0.05);
+    src.start(startAt, startOffset);
+    src.stop(endAt + 0.05);
     let stopped = false;
     return {
       stop() {
@@ -761,16 +1015,15 @@ const TP = (() => {
   const valveLog = [];
   const valveListeners = [];
   let lastFingering = '';
-  // When a key press "really" happened relative to the music you heard, allowing
-  // for a known audio delay (e.g. Bluetooth headphones).
-  const inputTime = (perf = performance.now()) => heardTime(perf) - (S.latencyMs || 0) / 1000;
-  function logValves() {
+  // When a key press was heard relative to the calibrated audio stream.
+  const inputTime = heardTime;
+  function logValves(perf = performance.now()) {
     if (actx) {
-      valveLog.push({ t: inputTime(), f: lastFingering });
+      valveLog.push({ t: inputTime(perf), f: lastFingering });
       if (valveLog.length > 400) valveLog.splice(0, 200);
     }
   }
-  function renderValves() {
+  function renderValves(perf = performance.now()) {
     for (const b of valveBtns) {
       const v = b.dataset.valve;
       const down = held.has(v) || touched.has(v) || latched.has(v);
@@ -782,7 +1035,7 @@ const TP = (() => {
     if (f !== lastFingering) {
       lastFingering = f;
       for (const b of valveBtns) b.classList.remove('locking');
-      logValves();
+      logValves(perf);
       for (const it of live) tryHit(it, f);
       valveListeners.forEach(fn => fn(f));
     }
@@ -795,12 +1048,30 @@ const TP = (() => {
     }
     return cur;
   }
-  // Judge a note due on the beat at audio time t. Holding the right valves by the
-  // beat is 'perfect'; getting there within `grace` seconds after is 'late'.
+  // Judge a note due on the beat at audio time t. Holding the right valves on
+  // the beat is 'perfect' (even if you leave early for the next note); landing
+  // within `grace` after (beyond transient pass-throughs) is 'perfect' or 'late'.
   function judgeBeat(t, midi, grace) {
-    const at = fingeringAt(t + grace);
-    if (!checkFingering(midi, at.f).ok) return { grade: 'miss', played: at.f };
-    return { grade: at.t <= t + 0.03 * timingScale() ? 'perfect' : 'late', played: at.f };
+    const end = t + grace;
+    const perfTol = 0.055 * timingScale();
+    let idx = -1;
+    for (let i = 0; i < valveLog.length; i++) {
+      if (valveLog[i].t <= t) idx = i; else break;
+    }
+    const cur = idx >= 0 ? valveLog[idx] : { t: -Infinity, f: '' };
+    const nextT = idx + 1 < valveLog.length ? valveLog[idx + 1].t : Infinity;
+    if (checkFingering(midi, cur.f).ok && nextT >= Math.min(end, t + 0.015)) {
+      return { grade: 'perfect', played: cur.f };
+    }
+    for (let i = idx + 1; i < valveLog.length && valveLog[i].t <= end; i++) {
+      const e = valveLog[i];
+      const holdUntil = i + 1 < valveLog.length ? valveLog[i + 1].t : Infinity;
+      if (checkFingering(midi, e.f).ok && (holdUntil >= end || holdUntil - e.t >= 0.025)) {
+        return { grade: e.t <= t + perfTol ? 'perfect' : 'late', played: e.f };
+      }
+    }
+    const at = fingeringAt(end);
+    return { grade: 'miss', played: at.f };
   }
   // How forgiving timed modes are.
   const timingScale = () => ({ strict: 0.6, normal: 1, lenient: 1.7 }[S.timing] || 1);
@@ -898,7 +1169,15 @@ const TP = (() => {
     const run = {
       nodes: [], timers: [], stopped: false,
       // Call fn when audio time t is actually heard.
-      at(t, fn) { run.timers.push(setTimeout(() => { if (!run.stopped) fn(); }, Math.max(0, (t - heardTime()) * 1000))); },
+      at(t, fn) {
+        const fire = () => {
+          if (run.stopped) return;
+          const rem = (t - heardTime()) * 1000;
+          if (rem > 4) { run.timers.push(setTimeout(fire, rem)); return; }
+          fn();
+        };
+        run.timers.push(setTimeout(fire, Math.max(0, (t - heardTime()) * 1000)));
+      },
       add(n) { if (run.stopped) { try { n.stop(); } catch (e) { /* done */ } } else run.nodes.push(n); },
       play(midi, dur, t, gate = false, vol = 1) { playMidi(midi, dur, t, gate, vol).then(n => run.add(n)); },
       click(t, accent) { run.add(click(t, accent)); },
@@ -927,7 +1206,7 @@ const TP = (() => {
     for (const b of valveBtns) b.classList.toggle('answer', f.includes(b.dataset.valve));
     const cue = $('openCue');
     if (!cue) return;
-    if (showOpen && f === '') setOpenCue('Open — no valves', 'answer');
+    if (showOpen && f === '') setOpenCue('0 — no valves', 'answer');
     else if (cue.classList.contains('answer')) setOpenCue('');
   }
   function clearLatched() { latched.clear(); setValvesLocking(false); renderValves(); }
@@ -955,11 +1234,11 @@ const TP = (() => {
         ? `<span class="num">${v}</span><kbd>${key.toUpperCase()}</kbd>`
         : `<span class="cap"></span><span class="stem"></span><span class="casing"><b>${key === ';' ? ';' : key.toUpperCase()}</b><small>${v}</small></span>`;
       b.addEventListener('mousedown', e => e.preventDefault());
-      const toggleLatch = () => {
+      const toggleLatch = perf => {
         if (slide) { const on = latched.has(v); latched.clear(); if (!on) latched.add(v); }
         else if (latched.has(v)) latched.delete(v);
         else latched.add(v);
-        renderValves();
+        renderValves(perf);
       };
       // Touch: a valve is down while your finger is on it, like a real one, and
       // several fingers can hold several valves. Mouse: toggle immediately on press.
@@ -967,26 +1246,26 @@ const TP = (() => {
       b.addEventListener('pointerdown', e => {
         byTouch = e.pointerType !== 'mouse';
         if (!byTouch) {
-          if (e.button === 0) { e.preventDefault(); toggleLatch(); }
+          if (e.button === 0) { e.preventDefault(); toggleLatch(e.timeStamp); }
           return;
         }
         e.preventDefault();
         try { b.setPointerCapture(e.pointerId); } catch (err) { /* not capturable */ }
         latched.clear();
         touched.add(v);
-        renderValves();
+        renderValves(e.timeStamp);
       });
       const lift = e => {
         if (e.pointerType === 'mouse' || !touched.has(v)) return;
         touched.delete(v);
-        renderValves();
+        renderValves(e.timeStamp);
       };
       b.addEventListener('pointerup', lift);
       b.addEventListener('pointercancel', lift);
       b.addEventListener('contextmenu', e => { if (byTouch) e.preventDefault(); });
       b.addEventListener('click', e => {
         if (byTouch || e.detail > 0) { byTouch = false; return; }
-        toggleLatch();
+        toggleLatch(e.timeStamp);
       });
       box.appendChild(b);
     });
@@ -996,7 +1275,7 @@ const TP = (() => {
     if (hint) {
       hint.innerHTML = slide
         ? 'Slide: hold <kbd>1</kbd>–<kbd>7</kbd> for the position (or touch and hold one; a mouse click picks one).'
-        : `Valves: hold ${keys.map(k => `<kbd>${k.toUpperCase()}</kbd>`).join(' ')}, or hold the pistons with your fingers on a touch screen (a mouse click toggles one). No valves = open.`;
+        : `Valves: hold ${keys.map(k => `<kbd>${k.toUpperCase()}</kbd>`).join(' ')}, or hold the pistons with your fingers on a touch screen (a mouse click toggles one). No valves = 0.`;
     }
     lastFingering = '';
   }
@@ -1042,7 +1321,7 @@ const TP = (() => {
     keyFifths, keySigAcc, shownAccidentals, majorLetters,
     el, stepOf, yOf, stepRange, drawStaff, drawStaffBase, staffStart, accGlyph, useClef, comboCents,
     clef: () => clef,
-    audio, heardTime, preload, playMidi, playSolo, playPiano, click, makeRun, hz,
+    audio, rawHeardTime, heardTime, preload, playMidi, playSolo, playPiano, click, makeRun, hz, measureSampleOnset, findSampleLoop, renderSampleLoop,
     VALVE_KEYS, held, touched, fingering, renderValves, markAnswer, setOpenCue, setValvesLocking, clearLatched, resetValves,
     logValves, fingeringAt, judgeBeat, onValves: fn => valveListeners.push(fn), setSubmitLabel,
     inputTime, graceFor, timingScale, soundAsYouPlay, producedBy,

@@ -202,7 +202,7 @@
     if (S.fMode === 'auto' && !usingMic()) {
       const isOpen = TP.checkFingering(q.midi, '').ok;
       if (curF !== '' && TP.checkFingering(q.midi, curF).ok) checkAuto(curF, 420);
-      else if (isOpen) TP.setOpenCue(hadValves ? 'Open — release valves or Space' : 'Open — press Space');
+      else if (isOpen) TP.setOpenCue(hadValves ? '0 — release valves or Space' : '0 — press Space');
     }
   }
 
@@ -266,17 +266,17 @@
   // Auto: accept as soon as the right valves are held (briefly, so passing
   // through a combination on the way to another doesn't count). Open notes
   // also accept on valve release if you came from a pressed fingering.
-  function checkAuto(f, delay = 120) {
+  function checkAuto(f, delay = 75) {
     clearTimeout(autoTimer);
     TP.setValvesLocking(false);
     if (!active || S.fMode !== 'auto' || usingMic() || phase !== 'asking' || !q) return;
     if (f === '') {
       if (!TP.checkFingering(q.midi, '').ok) return;
-      if (!hadValves) { TP.setOpenCue('Open — press Space'); return; }
-      TP.setOpenCue('Open — holding…');
+      if (!hadValves) { TP.setOpenCue('0 — press Space'); return; }
+      TP.setOpenCue('0 — holding…');
       autoTimer = setTimeout(() => {
         if (phase === 'asking' && TP.fingering() === '') submit();
-      }, 180);
+      }, 120);
       return;
     }
     if (!TP.checkFingering(q.midi, f).ok) return;
@@ -294,7 +294,7 @@
         TP.setValvesLocking(true);
         reviewTimer = setTimeout(() => {
           if (phase === 'reviewing' && TP.fingering() === f) { TP.setValvesLocking(false); TP.markAnswer(''); next(); }
-        }, 160);
+        }, 100);
       }
       return;
     }
@@ -442,7 +442,7 @@
       timed: 'A new note every few beats. Play each one before the next arrives.',
     }[S.fMode] : {
       self: 'Finger the note, then press Space.',
-      auto: `Just hold the right ${TP.inputWord()} — it moves on by itself.` + (TP.inst().kind === 'slide' ? '' : ' Open notes: press Space.'),
+      auto: `Just hold the right ${TP.inputWord()} — it moves on by itself.` + (TP.inst().kind === 'slide' ? '' : ' For 0 (no valves): press Space.'),
       timed: `A new note every few beats. Hold its ${TP.inputWord()} before the next one arrives.`,
     }[S.fMode];
     TP.setSubmitLabel(S.fMode === 'timed' ? (timed ? 'Stop' : 'Start') : usingMic() ? 'Show answer' : 'Submit');
