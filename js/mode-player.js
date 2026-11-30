@@ -77,25 +77,53 @@
   }
   function close() { pause(); cur = null; $('plPlayer').hidden = true; }
   const dur = () => (cur && (cur.duration || audio.duration)) || 0;
+  let waveCache = null, waveKey = '', themeColors = null, themeKey = '';
+  let lastPosStr = '', lastDurStr = '', lastLoopStr = '';
+  function getColors() {
+    const key = `${document.documentElement.dataset.theme || ''}:${window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches}:${document.documentElement.dataset.cb || ''}`;
+    if (!themeColors || key !== themeKey) {
+      themeKey = key;
+      const st = getComputedStyle(document.documentElement);
+      themeColors = {
+        brassSoft: st.getPropertyValue('--brass-soft').trim(),
+        muted: st.getPropertyValue('--muted').trim(),
+        brass: st.getPropertyValue('--brass').trim(),
+      };
+    }
+    return themeColors;
+  }
+  function getWaveCache(W, H, dpr, colors) {
+    const k = `${cur ? cur.id : ''}:${W}:${H}:${dpr}:${themeKey}:${cur && cur.peaks ? cur.peaks.length : 0}`;
+    if (waveCache && k === waveKey) return waveCache;
+    waveKey = k;
+    if (!waveCache) waveCache = document.createElement('canvas');
+    waveCache.width = W * dpr;
+    waveCache.height = H * dpr;
+    const wg = waveCache.getContext('2d');
+    wg.setTransform(dpr, 0, 0, dpr, 0, 0);
+    wg.clearRect(0, 0, W, H);
+    if (cur && cur.peaks) {
+      wg.fillStyle = colors.muted;
+      const n = cur.peaks.length;
+      for (let i = 0; i < n; i++) { const h = Math.max(1, cur.peaks[i] * (H - 8)); wg.fillRect(i / n * W, (H - h) / 2, Math.max(1, W / n - 0.5), h); }
+    }
+    return waveCache;
+  }
   function draw() {
     const cv = $('plWave'), dpr = window.devicePixelRatio || 1, W = cv.clientWidth || 600, H = 90;
-    cv.width = W * dpr; cv.height = H * dpr;
+    if (cv.width !== W * dpr || cv.height !== H * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
     const g = cv.getContext('2d');
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, W, H);
-    const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+    const colors = getColors();
     const D = dur();
     if (cur && cur.a !== undefined && cur.b !== undefined && D) {
-      g.fillStyle = css('--brass-soft');
+      g.fillStyle = colors.brassSoft;
       g.fillRect(cur.a / D * W, 0, (cur.b - cur.a) / D * W, H);
     }
-    if (cur && cur.peaks) {
-      g.fillStyle = css('--muted');
-      const n = cur.peaks.length;
-      for (let i = 0; i < n; i++) { const h = Math.max(1, cur.peaks[i] * (H - 8)); g.fillRect(i / n * W, (H - h) / 2, Math.max(1, W / n - 0.5), h); }
-    }
+    g.drawImage(getWaveCache(W, H, dpr, colors), 0, 0, W, H);
     if (D) {
-      g.fillStyle = css('--brass');
+      g.fillStyle = colors.brass;
       g.fillRect(audio.currentTime / D * W - 1, 0, 2, H);
     }
     // The music follows (once you've tapped the beat).
@@ -103,9 +131,11 @@
       const tick = TP.beatMap.tick(cur.beats, audio.currentTime, mv.bt);
       mv.view.playhead(tick !== null && tick >= 0 && tick <= mv.tl.total ? tick : null);
     }
-    $('plPos').textContent = fmt(audio.currentTime);
-    $('plDur').textContent = fmt(D);
-    $('plLoopTxt').textContent = cur && cur.a !== undefined && cur.b !== undefined ? `loop ${fmt(cur.a)}–${fmt(cur.b)}` : 'drag on the waveform to pick a loop';
+    const posStr = fmt(audio.currentTime), durStr = fmt(D);
+    const loopStr = cur && cur.a !== undefined && cur.b !== undefined ? `loop ${fmt(cur.a)}–${fmt(cur.b)}` : 'drag on the waveform to pick a loop';
+    if (posStr !== lastPosStr) { lastPosStr = posStr; $('plPos').textContent = posStr; }
+    if (durStr !== lastDurStr) { lastDurStr = durStr; $('plDur').textContent = durStr; }
+    if (loopStr !== lastLoopStr) { lastLoopStr = loopStr; $('plLoopTxt').textContent = loopStr; }
   }
   // While playing: follow along, and jump back to A at B when looping.
   function frame() {

@@ -149,8 +149,8 @@
     }
   });
   $('metroGo').addEventListener('click', () => (timer ? stop() : start()));
-  $('metroSlower').addEventListener('click', () => setBpm(S.metro.bpm - 1));
-  $('metroFaster').addEventListener('click', () => setBpm(S.metro.bpm + 1));
+  TP.holdButton($('metroSlower'), () => setBpm(S.metro.bpm - 1));
+  TP.holdButton($('metroFaster'), () => setBpm(S.metro.bpm + 1));
   $('metroRange').addEventListener('input', e => setBpm(Number(e.target.value)));
   $('metroBeats').addEventListener('change', e => { S.metro.beats = Number(e.target.value); TP.save(); render(); });
   $('metroSub').addEventListener('change', e => { S.metro.sub = Number(e.target.value); TP.save(); render(); });

@@ -24,9 +24,9 @@
     if (lt) { ltFinish(); return; }
     if (!TP.mic.active) await startMic();
     if (!TP.mic.active) { ltSay('The long-tone challenge needs the microphone.', 'bad'); return; }
-    lt = { midi: Number(ltNote.value), goal: Number(ltGoal.value), shape: $('ltShape').value, phase: 'wait', cents: [], pts: [], readings: [] };
+    lt = { midi: Number(ltNote.value), goal: Number(ltGoal.value), shape: $('ltShape').value, phase: 'wait', cents: [], pts: [], readings: [], lastSec: '' };
     $('ltStart').textContent = 'Stop';
-    $('ltBar').style.width = '0%';
+    $('ltBar').style.transform = 'scaleX(0)';
     drawLt(lt);
     const best = ltBest(lt.midi);
     ltSay(`Play ${TP.label(TP.spell(lt.midi, 'flats'))} (${FINGERINGS[lt.midi].map(TP.fmtFingering).join(' or ')}) when you're ready…` + (best ? ` Best: ${best.toFixed(1)} s.` : ''));
@@ -56,21 +56,36 @@
   // Target loudness, in dB below the loudest, at fraction x of the goal.
   const target = (shape, x) => ({ cres: -SPAN + SPAN * x, dim: -SPAN * x, swell: x < 0.5 ? -SPAN + 2 * SPAN * x : SPAN - 2 * SPAN * x }[shape] || 0);
   const dbOf = (rms, max) => Math.max(-24, 20 * Math.log10(rms / max));
+  let ltUi = null;
   function drawLt(r) {
     const g = $('ltGraph');
     g.hidden = false;
     $('ltKey').hidden = false;
-    g.textContent = '';
     const pts = r.pts, len = Math.max(r.goal, pts.length ? pts[pts.length - 1].t : 0);
     const X = t => 6 + (t / len) * 288, Yd = d => 8 + (-d / 24) * 80, Yc = c => 48 - Math.max(-30, Math.min(30, c)) * 1.3;
-    g.appendChild(TP.el('line', { x1: 6, x2: 294, y1: 48, y2: 48, class: 'mid' }));
     const tline = [];
     for (let i = 0; i <= 40; i++) tline.push(`${X(r.goal * i / 40)},${Yd(target(r.shape, i / 40))}`);
-    g.appendChild(TP.el('polyline', { points: tline.join(' '), class: 'target' }));
-    if (pts.length < 2) return;
+    if (!ltUi || ltUi.shape !== r.shape || ltUi.goal !== r.goal) {
+      g.textContent = '';
+      g.appendChild(TP.el('line', { x1: 6, x2: 294, y1: 48, y2: 48, class: 'mid' }));
+      const tgt = TP.el('polyline', { points: tline.join(' '), class: 'target' });
+      const loud = TP.el('polyline', { points: '', class: 'loud' });
+      const pitch = TP.el('polyline', { points: '', class: 'pitch' });
+      g.appendChild(tgt);
+      g.appendChild(loud);
+      g.appendChild(pitch);
+      ltUi = { tgt, loud, pitch, shape: r.shape, goal: r.goal };
+    } else {
+      ltUi.tgt.setAttribute('points', tline.join(' '));
+    }
+    if (pts.length < 2) {
+      ltUi.loud.setAttribute('points', '');
+      ltUi.pitch.setAttribute('points', '');
+      return;
+    }
     const max = Math.max(...pts.map(p => p.rms));
-    g.appendChild(TP.el('polyline', { points: pts.map(p => `${X(p.t)},${Yd(dbOf(p.rms, max))}`).join(' '), class: 'loud' }));
-    g.appendChild(TP.el('polyline', { points: pts.map(p => `${X(p.t)},${Yc(p.c)}`).join(' '), class: 'pitch' }));
+    ltUi.loud.setAttribute('points', pts.map(p => `${X(p.t)},${Yd(dbOf(p.rms, max))}`).join(' '));
+    ltUi.pitch.setAttribute('points', pts.map(p => `${X(p.t)},${Yc(p.c)}`).join(' '));
   }
   // How well the loudness followed the shape, and whether the pitch moved with it.
   function shapeReport(r) {
@@ -121,8 +136,9 @@
       lt.pts.push({ t: r.t - lt.start, rms: r.rms, c: r.cents });
       if (lt.pts.length % 3 === 0) drawLt(lt);
       const held = lt.last - lt.start;
-      $('ltBar').style.width = Math.min(100, (held / lt.goal) * 100) + '%';
-      ltSay(`${held.toFixed(1)} s`, held >= lt.goal ? 'good' : '');
+      $('ltBar').style.transform = `scaleX(${Math.min(1, held / lt.goal).toFixed(3)})`;
+      const secStr = held.toFixed(1) + ' s';
+      if (secStr !== lt.lastSec) { lt.lastSec = secStr; ltSay(secStr, held >= lt.goal ? 'good' : ''); }
     } else if (r.t - lt.last > 0.3) {
       ltFinish();
     }
@@ -138,7 +154,7 @@
     const top = Math.floor(MAX_RATE * 60 / S.tgSub);
     S.tgBpm = Math.max(40, Math.min(top, Math.round(v)));
     $('tgBpm').textContent = S.tgBpm;
-    TP.save();
+    TP.saveSoon();
   }
   function tgSay(text, cls = '') { $('tgMsg').className = 'feedback' + (cls ? ' ' + cls : ''); $('tgMsg').textContent = text || ' '; }
   function tgStop(msg) {
@@ -224,8 +240,9 @@
   $('tgStart').addEventListener('click', tgStart);
   $('tgSub').value = String(S.tgSub || 4);
   $('tgSub').addEventListener('change', e => { S.tgSub = Number(e.target.value); tgSetBpm(S.tgBpm); });
-  $('tgSlower').addEventListener('click', () => tgSetBpm(S.tgBpm - 4));
-  $('tgFaster').addEventListener('click', () => tgSetBpm(S.tgBpm + 4));
+  TP.holdButton($('tgSlower'), () => tgSetBpm(S.tgBpm - 4));
+  TP.holdButton($('tgFaster'), () => tgSetBpm(S.tgBpm + 4));
+  TP.stepperWheel($('tgSlower'), d => tgSetBpm(S.tgBpm + d));
   tgSetBpm(S.tgBpm || 80);
 
 
@@ -310,25 +327,30 @@
     TP.outputUntil = Math.max(TP.outputUntil, t0 + pat.dur);
     return o;
   }
+  let bzUi = null;
   function drawBuzz(run) {
     const pat = BUZZES[$('bzPattern').value], base = Number($('bzNote').value) || 41;
     const g = $('bzGraph');
-    g.textContent = '';
-    const tops = [];
-    for (let k = 0; k <= 60; k++) tops.push(pat.at(pat.dur * k / 60, base));
-    const lo = Math.min(...tops) - 3, hi = Math.max(...tops) + 3;
-    const X = t => 6 + (t / pat.dur) * 288, Y = m => 6 + (hi - m) / (hi - lo) * 98;
-    for (let m = Math.ceil(lo); m <= hi; m++) {
-      if (m % 12 === base % 12) {
-        g.appendChild(TP.el('line', { x1: 6, x2: 294, y1: Y(m), y2: Y(m), class: 'mid' }));
-        g.appendChild(TP.el('text', { x: 296, y: Y(m) + 3, class: 'axis' }, TP.flatLabel(m)));
+    if (!bzUi || bzUi.pat !== pat || bzUi.base !== base || bzUi.run !== run) {
+      g.textContent = '';
+      const tops = [];
+      for (let k = 0; k <= 60; k++) tops.push(pat.at(pat.dur * k / 60, base));
+      const lo = Math.min(...tops) - 3, hi = Math.max(...tops) + 3;
+      const X = t => 6 + (t / pat.dur) * 288, Y = m => 6 + (hi - m) / (hi - lo) * 98;
+      for (let m = Math.ceil(lo); m <= hi; m++) {
+        if (m % 12 === base % 12) {
+          g.appendChild(TP.el('line', { x1: 6, x2: 294, y1: Y(m), y2: Y(m), class: 'mid' }));
+          g.appendChild(TP.el('text', { x: 296, y: Y(m) + 3, class: 'axis' }, TP.flatLabel(m)));
+        }
       }
+      g.appendChild(TP.el('polyline', { points: tops.map((m, k) => `${X(pat.dur * k / 60)},${Y(m)}`).join(' '), class: 'target' }));
+      bzUi = { pat, base, run, X, Y, lo, hi, drawn: 0 };
     }
-    g.appendChild(TP.el('polyline', { points: tops.map((m, k) => `${X(pat.dur * k / 60)},${Y(m)}`).join(' '), class: 'target' }));
     if (!run) return;
-    for (const p of run.pts) {
+    while (bzUi.drawn < run.pts.length) {
+      const p = run.pts[bzUi.drawn++];
       const off = Math.abs(p.m - pat.at(p.t, base)) * 100;
-      g.appendChild(TP.el('circle', { cx: X(p.t), cy: Y(Math.max(lo, Math.min(hi, p.m))), r: 2, class: 'pt' + (off > 50 ? ' off' : off > 25 ? ' close' : '') }));
+      g.appendChild(TP.el('circle', { cx: bzUi.X(p.t), cy: bzUi.Y(Math.max(bzUi.lo, Math.min(bzUi.hi, p.m))), r: 2, class: 'pt' + (off > 50 ? ' off' : off > 25 ? ' close' : '') }));
     }
   }
   async function bzStart() {

@@ -168,6 +168,26 @@
     eq('ABC: a triplet of eighths fills a quarter (3 × 8 ticks)', tl.notes.slice(0, 3).map(n => n.dur), [8, 8, 8]);
     eq('ABC: a tie across the bar is one note', tl.notes[tl.notes.length - 1].dur, 96);
   }
+  {
+    const box = document.createElement('div');
+    const p = SC.parseABC('X:1\nM:4/4\nL:1/4\nK:Bb\nB,, C, D, E, | F, G, A, B, |]');
+    const v = SC.render(box, p, { singleLine: true, hints: true });
+    const barEnd = SC.timeline(p).measureStarts[1];
+    const before = v.posOfTick(barEnd - 0.05), at = v.posOfTick(barEnd);
+    const jump = Math.abs(at.x - before.x);
+    check('Scrolling score posOfTick is continuous across barlines (no teleport)', jump < 2, `jump ${jump.toFixed(2)} px`);
+    check('Scrolling score builds a lightweight pinSvg', !!v.pinSvg && v.pinW > 0);
+    v.setState(0, 'miss');
+    v.annotate(0, '1', 'miss');
+    v.resetRun();
+    check('Score resetRun clears run state cleanly', !box.querySelector('.sc-ev.miss') && !box.querySelector('.annot.miss'));
+  }
+  {
+    TP.saveSoon(50);
+    TP.flushSave();
+    const t1 = TP.heardTime(), t2 = TP.heardTime();
+    check('saveSoon, flushSave and monotonic heardTime work', typeof t1 === 'number' && t2 >= t1);
+  }
 
   // ---------- pitch detection on made-up signals ----------
   section('Pitch detection');
@@ -290,11 +310,22 @@
         check('Mock audition: the setup lists pieces to choose', w.document.getElementById('audDlg').open && w.document.querySelectorAll('#audList input').length >= 2);
         w.document.getElementById('audDlg').close();
         F.show('pieces');
+        F.pc.start('wait');
+        check('Pieces wait mode starts cleanly', F.pc.running && F.pc.running.kind === 'wait');
+        F.pc.stop();
         w.document.getElementById('pcShare').click();
         await new Promise(r => setTimeout(r, 400));
         const link = w.document.getElementById('shLink').value, m = /#p=(.+)$/.exec(link);
         check('Share: the link carries the open piece', !!m && (await C.decode(m[1])).lib === F.currentPiece().id, link.slice(0, 80));
         w.document.getElementById('shareDlg').close();
+        F.show('fingerings');
+        const fm = w.document.getElementById('fMode');
+        fm.value = 'timed'; fm.dispatchEvent(new w.Event('change'));
+        check('Fingerings timed mode shows beat dots', !w.document.getElementById('fBeatsDots').hidden && w.document.querySelectorAll('#fBeatsDots .dot').length > 0);
+        fm.value = 'auto'; fm.dispatchEvent(new w.Event('change'));
+        fm.value = 'self'; fm.dispatchEvent(new w.Event('change'));
+        F.modes.fingerings.submit();
+        F.modes.fingerings.submit();
         F.openSettings('look');
         await new Promise(r => setTimeout(r, 400));
         check('Settings says whether the browser will keep your progress', w.document.getElementById('dsKeep').textContent.length > 20);

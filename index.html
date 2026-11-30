@@ -167,6 +167,7 @@
         </span>
       </div>
       <div class="stage-main">
+        <div id="fBeatsDots" class="beat-dots timed-dots" hidden></div>
         <svg id="fStaff" role="img" aria-label="Note on the staff"></svg>
         <div id="fNoteName" class="note-name">&nbsp;</div>
       </div>
@@ -407,7 +408,7 @@
           <label class="pill" title="How loud over the note: the dashed line on the graph"><span>Shape</span><select id="ltShape"><option value="steady">Steady</option><option value="cres">Crescendo</option><option value="dim">Diminuendo</option><option value="swell">Swell (messa di voce)</option></select></label>
           <button id="ltStart" class="pill primary">Start</button>
         </div>
-        <div class="bar-h big"><span id="ltBar" style="width:0%"></span></div>
+        <div class="bar-h big"><span id="ltBar" style="transform:scaleX(0)"></span></div>
         <svg id="ltGraph" class="lt-graph" viewBox="0 0 300 96" role="img" aria-label="Loudness and pitch over the note" hidden></svg>
         <div class="lt-key" id="ltKey" hidden><i class="k-loud"></i>loudness <i class="k-target"></i>aim <i class="k-pitch"></i>pitch (±30¢)</div>
         <p id="ltMsg" class="feedback">&nbsp;</p>
@@ -458,7 +459,7 @@
         <div id="tunCents" class="tun-cents">&nbsp;</div>
         <div id="tunNeedleWrap" class="tun-meter idle">
           <div class="tun-scale"><span>−50</span><span>−25</span><span>0</span><span>+25</span><span>+50</span></div>
-          <div class="tun-track"><div class="tun-zone"></div><div id="tunNeedle" class="tun-needle"></div></div>
+          <div class="tun-track"><div class="tun-zone"></div><div id="tunRail" class="needle-rail"><div id="tunNeedle" class="tun-needle"></div></div></div>
         </div>
         <div id="tunFreq" class="tun-freq">&nbsp;</div>
         <div id="tunFing" class="tun-fing">&nbsp;</div>
@@ -478,7 +479,7 @@
         </div>
         <div id="intLive" class="inton-live" hidden>
           <div class="inton-target"><b id="intNote">–</b><span id="intFing"></span></div>
-          <div class="inton-meter"><div class="inton-zone"></div><div id="intNeedle" class="inton-needle"></div></div>
+          <div class="inton-meter"><div class="inton-zone"></div><div id="intRail" class="needle-rail"><div id="intNeedle" class="inton-needle"></div></div></div>
           <p id="intMsg" class="sub tight">Play the note and hold it steady.</p>
           <div class="pop-row center">
             <button id="intHear" class="pill ghost">♪ Hear it</button>
@@ -582,6 +583,7 @@
 
     <!-- Valves: shared by Fingerings and Scales, moved into whichever is open. -->
     <div id="valvePanel">
+      <div id="openCue" class="open-cue" aria-live="polite"></div>
       <div class="valves"></div>
       <div class="actions">
         <button id="submitBtn" class="primary">Submit <kbd>Space</kbd></button>

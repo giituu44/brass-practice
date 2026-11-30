@@ -101,14 +101,24 @@
   // ---------- drawing ----------
   const PX = 17 / 3, LEFT = 46, BAR_PAD = 14, SCALE = 1.1, STEM = 30;
   const svg = $('rhStaff');
-  let pattern = [];
+  let pattern = [], rhPlayhead = null, rhTrack = [];
 
   const barUnits = () => meter().beats * meter().bu;
   const xOf = pos => LEFT + 10 + pos * PX + Math.floor(pos / barUnits()) * BAR_PAD;
   const flagsFor = dur => (dur === 3 ? 2 : dur === 4 || dur === 6 || dur === 9 ? 1 : 0);
+  function xAtPos(pos) {
+    if (!rhTrack.length) return LEFT + 10;
+    if (pos <= rhTrack[0].pos) return rhTrack[0].x;
+    let lo = 0, hi = rhTrack.length - 1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (rhTrack[mid].pos <= pos) lo = mid; else hi = mid - 1; }
+    const a = rhTrack[lo], b = rhTrack[lo + 1];
+    if (!b || b.pos === a.pos) return a.x;
+    return a.x + (b.x - a.x) * ((pos - a.pos) / (b.pos - a.pos));
+  }
 
   function drawRhythm() {
     svg.textContent = '';
+    rhTrack = [];
     const m = meter(), bars = S.rhythmBars, total = bars * barUnits();
     const width = LEFT + total * PX + (bars - 1) * BAR_PAD + 14;
     svg.setAttribute('viewBox', `0 -50 ${width} 84`);
@@ -144,7 +154,9 @@
 
     pattern.forEach((e, i) => {
       const x = xOf(e.pos);
+      rhTrack.push({ pos: e.pos, x });
       const g = el('g', { class: 'rh-ev' + (e.result ? ' ' + e.result.grade : '') + (e.active ? ' active' : '') });
+      e.el = g;
       svg.appendChild(g);
       const put = (tag, a, t) => g.appendChild(el(tag, a, t));
       if (e.rest) {
@@ -172,6 +184,7 @@
           e.result.grade === 'miss' ? 'miss' : (e.result.ms > 0 ? '+' : '') + e.result.ms);
       }
     });
+    rhTrack.push({ pos: total, x: LEFT + total * PX + (bars - 1) * BAR_PAD - 4 });
 
     // Beams: primary across the group, secondary between neighbouring sixteenths
     // (or a short stub for a lone sixteenth, e.g. in a dotted-eighth pair).
@@ -199,6 +212,29 @@
         add('text', { x, y: -STEM - 5, 'font-size': 11, 'text-anchor': 'middle', class: 'tuplet' }, '3');
       }
     }
+    rhPlayhead = add('rect', { x: 0, y: -36, width: 2.5, height: 58, rx: 1.2, class: 'playhead', style: 'display:none' });
+  }
+  function setActive(e) {
+    pattern.forEach((p, idx) => {
+      const on = !!e && (p === e || (p.cont && pattern[idx - 1] === e));
+      p.active = on;
+      if (p.el) p.el.classList.toggle('active', on);
+    });
+  }
+  function followRhythm(r, tp, tEnd, unit) {
+    let lastPos = -Infinity;
+    const frame = () => {
+      if (running !== r || !rhPlayhead) return;
+      const now = TP.heardTime();
+      if (now < tp) { rhPlayhead.style.display = 'none'; requestAnimationFrame(frame); return; }
+      if (now > tEnd + 0.05) { rhPlayhead.style.display = 'none'; return; }
+      const pos = Math.max(lastPos, (now - tp) / unit);
+      lastPos = pos;
+      rhPlayhead.style.display = '';
+      rhPlayhead.style.transform = `translateX(${xAtPos(pos).toFixed(1)}px)`;
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
   }
 
   // ---------- beat dots ----------
@@ -242,9 +278,9 @@
     const was = running.kind;
     running = null;
     lightDot(-1);
-    pattern.forEach(e => { e.active = false; });
+    pattern.forEach(e => { e.active = false; if (e.el) e.el.classList.remove('active'); });
+    if (rhPlayhead) rhPlayhead.style.display = 'none';
     if (was !== 'metro') {
-      drawRhythm();
       say(readyText());
     }
     renderButtons();
@@ -290,7 +326,9 @@
     const t0 = ctx.currentTime + 0.3;
     const tp = t0 + m.beats * spb;
     const tEnd = tp + S.rhythmBars * barUnits() * unit;
-    running = { kind, nodes: [], timers: [], tp, unit, taps: [], tapFrom: tp - spb / 2, readings: [] };
+    const r = { kind, nodes: [], timers: [], tp, unit, taps: [], tapFrom: tp - spb / 2, readings: [] };
+    running = r;
+    followRhythm(r, tp, tEnd, unit);
 
     for (let b = 0; b < m.beats; b++) {
       const t = t0 + b * spb;
@@ -312,7 +350,7 @@
         const dur = e.dur + (e.tie && pattern[i + 1] ? pattern[i + 1].dur : 0);
         TP.playMidi(PLAY_NOTE, Math.min(dur * unit * 0.9, 1.2), t).then(n => running && running.nodes.push(n));
       }
-      at(t, () => { pattern.forEach(p => { p.active = p === e || (p.cont && pattern[pattern.indexOf(p) - 1] === e); }); drawRhythm(); });
+      at(t, () => setActive(e));
     });
     at(tEnd + 0.35 + (usingMic() ? 0.2 : 0), () => {
       const r = running;
@@ -391,11 +429,12 @@
     S.tempo = Math.max(40, Math.min(208, Math.round(v)));
     tempo.value = S.tempo;
     $('rhTempoOut').textContent = S.tempo;
-    save();
+    TP.saveSoon();
   }
   tempo.addEventListener('input', () => setTempo(Number(tempo.value)));
-  $('rhSlower').addEventListener('click', () => setTempo(S.tempo - 4));
-  $('rhFaster').addEventListener('click', () => setTempo(S.tempo + 4));
+  TP.holdButton($('rhSlower'), () => setTempo(S.tempo - 4));
+  TP.holdButton($('rhFaster'), () => setTempo(S.tempo + 4));
+  TP.stepperWheel($('rhSlower'), d => setTempo(S.tempo + d));
 
   const levelSel = $('rhLevel');
   LEVELS.forEach((name, i) => levelSel.add(new Option(`${i + 1}. ${name}`, i + 1)));

@@ -110,6 +110,7 @@
   // ---------- state & drawing ----------
   let run = [], idx = 0, states = [], mistakes = 0, startedAt = 0, finished = false;
   let flow = null;   // the play-along run while it's going
+  let scLayout = null, prevClasses = [];
 
   function layout() {
     const left = TP.staffStart(fifths()) + 6;
@@ -120,26 +121,76 @@
     return { xOf, bars, final, width: final + 8 };
   }
 
-  function draw() {
+  function buildSvg() {
     const { xOf, bars, final, width } = layout();
     const accs = TP.shownAccidentals(run, fifths(), i => Math.floor(i / PER_BAR));
-    const showCursor = !finished && (!flow || flow.started);
     const items = run.map((note, i) => ({
       note,
       x: xOf(i),
       acc: accs[i],
-      cls: i === idx && showCursor ? 'current' : states[i],
-      cursor: i === idx && showCursor,
+      cls: '',
+      cursor: i === 0,
       text: S.scaleShowFingerings ? (FINGERINGS[note.midi][0] || '0') : '',
     }));
     const lo = Math.min(...run.map(n => n.midi)), hi = Math.max(...run.map(n => n.midi));
     TP.drawStaff(svg, width, items, TP.stepRange(lo, hi), { fifths: fifths(), bars, final });
-    // Shrink a little to fit if that's enough; otherwise scroll sideways.
     const fit = scroller.clientWidth / width;
     const scale = fit >= 0.9 ? Math.min(SCALE, fit) : SCALE;
     svg.style.width = width * scale + 'px';
-    if (!finished) scroller.scrollLeft = xOf(idx) * scale - scroller.clientWidth / 2;
+    scLayout = {
+      xOf, width, scale,
+      x0: xOf(0),
+      cursor: svg.querySelector('.cursor'),
+      notes: [...svg.querySelectorAll('g.note')],
+    };
+    prevClasses = run.map(() => '');
+    updateVisuals(false);
   }
+
+  function updateVisuals(smoothScroll = true) {
+    if (!scLayout) { buildSvg(); return; }
+    const showCursor = !finished && (!flow || flow.started);
+    if (scLayout.cursor) {
+      if (showCursor && idx < run.length) {
+        scLayout.cursor.style.display = '';
+        scLayout.cursor.style.transform = `translateX(${scLayout.xOf(idx) - scLayout.x0}px)`;
+      } else {
+        scLayout.cursor.style.display = 'none';
+      }
+    }
+    if (!$('panel-scales').hidden) {
+      const n = !finished && S.scaleMode === 'step' && S.input !== 'mic' && run[idx];
+      const isOpen = n && FINGERINGS[n.midi] && FINGERINGS[n.midi][0] === '';
+      TP.setOpenCue(isOpen ? 'Open — press Space' : '');
+    }
+    for (let i = 0; i < scLayout.notes.length; i++) {
+      const want = i === idx && showCursor ? 'current' : (states[i] || '');
+      if (want === prevClasses[i]) continue;
+      prevClasses[i] = want;
+      const g = scLayout.notes[i];
+      g.setAttribute('class', 'note' + (want ? ' ' + want : ''));
+      const old = g.querySelector('.state-mark');
+      if (old) old.remove();
+      const mark = { wrong: '×', fixed: '›' }[want];
+      if (mark && run[i]) {
+        const y = Math.min(TP.yOf(TP.stepOf(run[i])) - 13, TP.yOf(10));
+        g.appendChild(TP.el('text', { x: scLayout.xOf(i), y, 'font-size': 13, 'text-anchor': 'middle', class: 'state-mark' }, mark));
+      }
+    }
+    if (!finished && run.length) {
+      const targetX = scLayout.xOf(Math.min(idx, run.length - 1)) * scLayout.scale;
+      const vw = scroller.clientWidth;
+      if (vw) {
+        if (!smoothScroll) scroller.scrollLeft = Math.max(0, targetX - vw / 2);
+        else if (targetX < scroller.scrollLeft + vw * 0.22 || targetX > scroller.scrollLeft + vw * 0.72) {
+          const to = Math.max(0, targetX - vw * 0.35);
+          if (scroller.scrollTo) scroller.scrollTo({ left: to, behavior: 'smooth' });
+          else scroller.scrollLeft = to;
+        }
+      }
+    }
+  }
+  function draw() { updateVisuals(true); }
 
   function say(text, cls = '') {
     feedback.className = 'feedback' + (cls ? ' ' + cls : '');
@@ -175,10 +226,11 @@
     finished = false;
     acceptedAt = TP.mic.active ? TP.heardTime() : 0;
     TP.resetValves();
+    TP.setOpenCue('');
     TP.setSubmitLabel(S.scaleMode === 'flow' ? 'Start' : 'Submit');
     intro();
     renderBest();
-    draw();
+    buildSvg();
   }
 
   function record(update) {
@@ -224,7 +276,7 @@
       mistakes++;
       states[idx] = 'wrong';
       say(`${TP.label(note)} is ${TP.checkFingering(note.midi, '').shown.map(TP.fmtFingering).join(' or ')} — play it to go on.`, 'bad');
-      TP.playMidi(note.midi, 0.9);
+      TP.playSolo(note.midi, 0.9);
       draw();
       return;
     }
@@ -236,7 +288,7 @@
     const { valid, shown } = TP.checkFingering(note.midi, '');
     if (!startedAt) startedAt = performance.now();
     TP.activity();
-    if (S.sound && S.input !== 'mic') TP.playMidi(note.midi, 0.7);
+    if (S.sound && S.input !== 'mic') TP.playSolo(note.midi, 0.7);
     if (ok) {
       states[idx] = states[idx] === 'wrong' ? 'fixed' : 'correct';
       idx++;
@@ -246,7 +298,7 @@
       mistakes++;
       states[idx] = 'wrong';
       say(`✗ ${TP.label(note)} is ${shown.map(TP.fmtFingering).join(' or ')} — try it again.`, 'bad');
-      TP.markAnswer(valid[0]);
+      TP.markAnswer(valid[0], true);
       TP.clearLatched();
     }
     draw();
@@ -434,7 +486,7 @@
     save();
     e.target.blur();
     renderFlowBtn();
-    if (e.target === $('scShowF')) draw();
+    if (e.target === $('scShowF')) buildSvg();
     else if (e.target !== $('scPlayAlong') && e.target !== $('scLoop')) reset();
   }
   for (const id of ['scKey', 'scType', 'scPattern', 'scOct', 'scStart', 'scMode', 'scShowF', 'scPlayAlong', 'scLoop']) {
@@ -452,12 +504,12 @@
     panel: 'panel-scales',
     valves: true,
     enter() { syncControls(); reset(); },
-    leave() { stopFlow(); stopListening(); TP.setSubmitLabel('Submit'); },
+    leave() { stopFlow(); stopListening(); TP.setOpenCue(''); TP.setSubmitLabel('Submit'); },
     autoStart: () => S.scaleMode === 'flow' && !flow,
     settingsChanged() { reset(); },
     preloadNotes: () => run.map(n => n.midi),
     submit,
-    hear() { if (!finished && run[idx]) TP.playMidi(run[idx].midi); },
+    hear() { if (!finished && run[idx]) TP.playSolo(run[idx].midi); },
     key(k) {
       if (k === ' ' || k === 'enter') { submit(); return true; }
       if (k === 'h') { this.hear(); return true; }

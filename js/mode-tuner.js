@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   const { S, store, $ } = TP;
-  let smooth = null;   // cents, smoothed while the same note holds
+  let smooth = null, lastHeardAt = 0;   // cents, smoothed while the same note holds
 
   // Chord tuning: where each note of the chord sits when tuned pure against the drone
   // (just intonation), in cents from the tuner's equal temperament.
@@ -31,8 +31,9 @@
   function render(r) {
     if ($('panel-tuner').hidden) return;
     const has = r && r.midi !== null;
-    $('tunNeedleWrap').classList.toggle('idle', !has);
     if (!has) {
+      if (r && smooth && performance.now() - lastHeardAt < 180) return;
+      $('tunNeedleWrap').classList.add('idle');
       smooth = null;
       $('tunNote').innerHTML = '–';
       $('tunCents').textContent = ' ';
@@ -40,6 +41,8 @@
       $('tunFing').textContent = ' ';
       return;
     }
+    lastHeardAt = performance.now();
+    $('tunNeedleWrap').classList.remove('idle');
     smooth = smooth && smooth.midi === r.midi ? { midi: r.midi, c: smooth.c * 0.6 + r.cents * 0.4 } : { midi: r.midi, c: r.cents };
     // With a chord note picked, the needle's centre is that note's pure tuning.
     const ct = chordTarget(r.midi);
@@ -50,7 +53,7 @@
       + (sharp.letter !== n.letter ? `<small> / ${sharp.letter}${TP.ACC_TEXT[sharp.acc]}</small>` : '');
     $('tunCents').textContent = (c > 0 ? '+' : '') + c + '¢ ' + (Math.abs(c) <= 8 ? (ct ? 'in tune with the drone' : 'in tune') : c > 0 ? 'sharp' : 'flat');
     $('tunCents').className = 'tun-cents' + (Math.abs(c) <= 8 ? ' good' : Math.abs(c) <= 20 ? ' close' : ' off');
-    $('tunNeedle').style.left = (50 + Math.max(-50, Math.min(50, c))) + '%';
+    $('tunRail').style.transform = `translateX(${Math.max(-50, Math.min(50, c))}%)`;
     $('tunNeedle').className = 'tun-needle' + (Math.abs(c) <= 8 ? ' good' : Math.abs(c) <= 20 ? ' close' : '');
     const concert = TP.inst().transpose ? ` · sounds ${TP.label(TP.spell(r.concert, 'flats'))} (concert)` : '';
     $('tunFreq').textContent = r.freq.toFixed(1) + ' Hz' + concert;
@@ -73,7 +76,7 @@
     $('tunStart').firstChild.textContent = TP.mic.active ? 'Stop listening ' : 'Start listening ';
   }
   $('tunStart').addEventListener('click', () => {
-    if (TP.mic.active) { TP.mic.stop(); renderBtn(); render(null); } else startMic();
+    if (TP.mic.active) { smooth = null; TP.mic.stop(); renderBtn(); render(null); } else startMic();
   });
 
 
@@ -122,8 +125,9 @@
   TP.modes.tuner = {
     panel: 'panel-tuner',
     valves: false,
-    enter() { $('tunA').textContent = `A = ${S.a4 || 440} Hz`; fillNotes(); renderBtn(); render(TP.mic.current); if (!TP.mic.active) startMic(); },
+    enter() { smooth = null; $('tunA').textContent = `A = ${S.a4 || 440} Hz`; fillNotes(); renderBtn(); render(TP.mic.current); if (!TP.mic.active) startMic(); },
     leave() {
+      smooth = null;
       if (TP.inton) TP.inton.stop();
       if (drone) droneToggle();
       if (S.input !== 'mic' && TP.mic.active) TP.mic.stop();

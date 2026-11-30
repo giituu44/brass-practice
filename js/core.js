@@ -126,8 +126,11 @@ const TP = (() => {
   const SMOKE = /[?&]smoke\b/.test(location.search);
   // Returns false if it couldn't save (storage blocked or full). The first failure
   // says so (once, until a save works again); `quiet` callers report it themselves.
-  let saveWarned = false;
+  let saveWarned = false, saveTimer = 0, saveDirty = false;
   function save(quiet = false) {
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+    saveDirty = false;
     if (SMOKE) return true;
     try {
       localStorage.setItem(STORE_KEY, serialize());
@@ -141,6 +144,18 @@ const TP = (() => {
       return false;
     }
   }
+  function saveSoon(delay = 800) {
+    if (SMOKE) return;
+    saveDirty = true;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { save(false); }, delay);
+  }
+  function flushSave() {
+    if (saveTimer || saveDirty) save(true);
+  }
+  window.addEventListener('pagehide', flushSave);
+  window.addEventListener('beforeunload', flushSave);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flushSave(); });
   // Setting values from earlier versions.
   if (S.tone === 'real') S.tone = 'musyng';
   if (/^iowa_/.test(S.tone)) S.tone = 'iowa';
@@ -182,7 +197,7 @@ const TP = (() => {
     d.n++;
     // Today's snapshot, for the trend in Progress.
     if (store.snap) store.snap[dayKey()] = notesMastered();
-    save();
+    saveSoon();
     progressListeners.forEach(fn => fn());
   }
   // Time with sound coming out of the horn, as the mic hears it (sec at a time): kept per
@@ -197,14 +212,14 @@ const TP = (() => {
     remindRest(sound.stretch / 60);
     const d = store.days[dayKey()] || (store.days[dayKey()] = { sec: 0, n: 0 });
     d.play = (d.play || 0) + sec;
-    if ((sound.unsaved += sec) >= 15) { sound.unsaved = 0; save(); }
+    if ((sound.unsaved += sec) >= 15) { sound.unsaved = 0; saveSoon(); }
   }
   // Today's routine: modes mark what's been done, e.g. markDone('scale').
   function markDone(key, n = 1) {
     const d = store.days[dayKey()] || (store.days[dayKey()] = { sec: 0, n: 0 });
     d.done = d.done || {};
     d.done[key] = (d.done[key] || 0) + n;
-    save();
+    saveSoon();
     progressListeners.forEach(fn => fn());
   }
   // Notes you've mastered in your practice range (3+ answers, 85%+ recently).
@@ -495,12 +510,23 @@ const TP = (() => {
   }
 
   // Map a performance.now() time to the audio-clock time being heard at that
-  // moment, so taps can be compared with scheduled clicks despite output latency.
+  // moment, so taps and visual playheads stay smooth despite output-timestamp jitter.
+  let clockOffset = null, lastClockAt = 0;
   function heardTime(perf = performance.now()) {
     const ctx = audio();
+    const nowPerf = performance.now();
     const ts = ctx.getOutputTimestamp ? ctx.getOutputTimestamp() : null;
-    if (ts && ts.performanceTime) return ts.contextTime + (perf - ts.performanceTime) / 1000;
-    return ctx.currentTime - (ctx.outputLatency || ctx.baseLatency || 0) + (perf - performance.now()) / 1000;
+    const rawOffset = ts && ts.performanceTime > 0 && ts.contextTime >= 0
+      ? ts.contextTime - ts.performanceTime / 1000
+      : ctx.currentTime - (ctx.outputLatency || ctx.baseLatency || 0) - nowPerf / 1000;
+    if (clockOffset === null || ctx.state !== 'running' || Math.abs(rawOffset - clockOffset) > 0.12) {
+      clockOffset = rawOffset;
+      lastClockAt = nowPerf;
+    } else if (nowPerf - lastClockAt >= 12) {
+      clockOffset = clockOffset * 0.94 + rawOffset * 0.06;
+      lastClockAt = nowPerf;
+    }
+    return clockOffset + perf / 1000;
   }
 
   const sampleKey = midi => {
@@ -569,21 +595,48 @@ const TP = (() => {
     }
   }
 
+  let soloNode = null, soloSeq = 0;
+  function playSolo(written, dur = 1.3, at = 0, gate = true, vol = 1) {
+    const seq = ++soloSeq;
+    if (soloNode) { try { soloNode.stop(); } catch (e) { /* done */ } soloNode = null; }
+    return playMidi(written, dur, at, gate, vol).then(n => {
+      if (seq !== soloSeq) { try { n.stop(); } catch (e) { /* done */ } }
+      else soloNode = n;
+      return n;
+    });
+  }
+
   function playBuffer(buf, rate, dur, t, vol = 1) {
     const src = actx.createBufferSource();
     src.buffer = buf;
     src.playbackRate.value = rate;
     const g = actx.createGain();
     const level = (SET_GAIN[tone()] || 1) * vol;
+    const attack = Math.min(0.004, dur * 0.1);
     const release = Math.min(0.25, dur * 0.4);
-    g.gain.setValueAtTime(level, t);
-    g.gain.setValueAtTime(level, t + dur - release);
-    g.gain.linearRampToValueAtTime(0.0001, t + dur);
+    const fadeStart = Math.max(t + attack, t + dur - release);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(level, t + attack);
+    g.gain.setValueAtTime(level, fadeStart);
+    g.gain.linearRampToValueAtTime(0.0001, Math.max(fadeStart + 0.005, t + dur));
     src.connect(g);
     g.connect(actx.destination);
     src.start(t);
     src.stop(t + dur + 0.05);
-    return src;
+    let stopped = false;
+    return {
+      stop() {
+        if (stopped) return;
+        stopped = true;
+        try {
+          const now = actx.currentTime;
+          if (g.gain.cancelAndHoldAtTime) g.gain.cancelAndHoldAtTime(now);
+          else g.gain.cancelScheduledValues(now);
+          g.gain.setTargetAtTime(0.0001, now, 0.008);
+          src.stop(now + 0.05);
+        } catch (e) { /* already stopped */ }
+      },
+    };
   }
 
   function playSynth(midi, dur, at, vol = 1) {
@@ -616,7 +669,20 @@ const TP = (() => {
     });
     lp.connect(out);
     out.connect(actx.destination);
-    return { stop() { oscs.forEach(o => { try { o.stop(); } catch (e) { /* already stopped */ } }); } };
+    let stopped = false;
+    return {
+      stop() {
+        if (stopped) return;
+        stopped = true;
+        try {
+          const now = actx.currentTime;
+          if (out.gain.cancelAndHoldAtTime) out.gain.cancelAndHoldAtTime(now);
+          else out.gain.cancelScheduledValues(now);
+          out.gain.setTargetAtTime(0.0001, now, 0.008);
+          oscs.forEach(o => { try { o.stop(now + 0.05); } catch (e) { /* already stopped */ } });
+        } catch (e) { /* done */ }
+      },
+    };
   }
 
   // Accompaniment piano: a soft FM electric piano (no samples to load). Concert pitch.
@@ -709,11 +775,13 @@ const TP = (() => {
       const v = b.dataset.valve;
       const down = held.has(v) || touched.has(v) || latched.has(v);
       b.classList.toggle('down', down);
+      if (!down) b.classList.remove('locking');
       b.setAttribute('aria-pressed', String(down));
     }
     const f = fingering();
     if (f !== lastFingering) {
       lastFingering = f;
+      for (const b of valveBtns) b.classList.remove('locking');
       logValves();
       for (const it of live) tryHit(it, f);
       valveListeners.forEach(fn => fn(f));
@@ -752,11 +820,47 @@ const TP = (() => {
     const j = judgeBeat(t, midi, graceFor(dur));
     return { grade: j.grade, played: j.played };
   }
+  function holdButton(btn, fn) {
+    if (!btn) return;
+    let holdTimer = 0, repTimer = 0, usedPointer = false;
+    const stop = () => {
+      clearTimeout(holdTimer);
+      clearInterval(repTimer);
+      holdTimer = 0;
+      repTimer = 0;
+      if (usedPointer) setTimeout(() => { usedPointer = false; }, 0);
+    };
+    btn.addEventListener('pointerdown', e => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      e.preventDefault();
+      usedPointer = true;
+      clearTimeout(holdTimer);
+      clearInterval(repTimer);
+      fn();
+      holdTimer = setTimeout(() => { repTimer = setInterval(fn, 75); }, 360);
+    });
+    for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) btn.addEventListener(ev, stop);
+    window.addEventListener('blur', stop);
+    btn.addEventListener('click', e => {
+      if (usedPointer && e.detail > 0) { usedPointer = false; return; }
+      usedPointer = false;
+      fn();
+    });
+  }
+  function stepperWheel(el, stepFn) {
+    const box = el && el.closest && el.closest('.stepper');
+    if (!box) return;
+    box.addEventListener('wheel', e => {
+      e.preventDefault();
+      stepFn(e.deltaY < 0 ? 2 : -2);
+    }, { passive: false });
+  }
   // A − / + tempo control: clamps, shows and saves; returns the setter (for the + and − keys).
   function tempoControl(outId, slowerId, fasterId, { min, max, get, put }) {
-    const set = v => { put(Math.max(min, Math.min(max, Math.round(v)))); $(outId).textContent = get(); save(); return get(); };
-    $(slowerId).addEventListener('click', () => set(get() - 4));
-    $(fasterId).addEventListener('click', () => set(get() + 4));
+    const set = v => { put(Math.max(min, Math.min(max, Math.round(v)))); $(outId).textContent = get(); saveSoon(); return get(); };
+    holdButton($(slowerId), () => set(get() - 4));
+    holdButton($(fasterId), () => set(get() + 4));
+    stepperWheel($(slowerId), d => set(get() + d));
     return set;
   }
 
@@ -810,11 +914,24 @@ const TP = (() => {
   }
 
   function setSubmitLabel(text) { $('submitBtn').firstChild.textContent = text + ' '; }
-  function markAnswer(f) {
-    for (const b of valveBtns) b.classList.toggle('answer', f.includes(b.dataset.valve));
+  function setOpenCue(text = '', cls = '') {
+    const cue = $('openCue');
+    if (!cue) return;
+    cue.textContent = text;
+    cue.className = 'open-cue' + (cls ? ' ' + cls : '');
   }
-  function clearLatched() { latched.clear(); renderValves(); }
-  function resetValves() { latched.clear(); markAnswer(''); renderValves(); }
+  function setValvesLocking(on) {
+    for (const b of valveBtns) b.classList.toggle('locking', !!on && b.classList.contains('down'));
+  }
+  function markAnswer(f, showOpen = false) {
+    for (const b of valveBtns) b.classList.toggle('answer', f.includes(b.dataset.valve));
+    const cue = $('openCue');
+    if (!cue) return;
+    if (showOpen && f === '') setOpenCue('Open — no valves', 'answer');
+    else if (cue.classList.contains('answer')) setOpenCue('');
+  }
+  function clearLatched() { latched.clear(); setValvesLocking(false); renderValves(); }
+  function resetValves() { latched.clear(); setValvesLocking(false); markAnswer(''); renderValves(); }
 
   // Valve buttons (J K L ;) or slide positions (1–7) for the current instrument.
   function buildInputs() {
@@ -838,13 +955,21 @@ const TP = (() => {
         ? `<span class="num">${v}</span><kbd>${key.toUpperCase()}</kbd>`
         : `<span class="cap"></span><span class="stem"></span><span class="casing"><b>${key === ';' ? ';' : key.toUpperCase()}</b><small>${v}</small></span>`;
       b.addEventListener('mousedown', e => e.preventDefault());
+      const toggleLatch = () => {
+        if (slide) { const on = latched.has(v); latched.clear(); if (!on) latched.add(v); }
+        else if (latched.has(v)) latched.delete(v);
+        else latched.add(v);
+        renderValves();
+      };
       // Touch: a valve is down while your finger is on it, like a real one, and
-      // several fingers can hold several valves. The mouse can only click, so a
-      // click toggles a valve instead.
+      // several fingers can hold several valves. Mouse: toggle immediately on press.
       let byTouch = false;
       b.addEventListener('pointerdown', e => {
         byTouch = e.pointerType !== 'mouse';
-        if (!byTouch) return;
+        if (!byTouch) {
+          if (e.button === 0) { e.preventDefault(); toggleLatch(); }
+          return;
+        }
         e.preventDefault();
         try { b.setPointerCapture(e.pointerId); } catch (err) { /* not capturable */ }
         latched.clear();
@@ -859,12 +984,9 @@ const TP = (() => {
       b.addEventListener('pointerup', lift);
       b.addEventListener('pointercancel', lift);
       b.addEventListener('contextmenu', e => { if (byTouch) e.preventDefault(); });
-      b.addEventListener('click', () => {
-        if (byTouch) { byTouch = false; return; }
-        if (slide) { const on = latched.has(v); latched.clear(); if (!on) latched.add(v); }
-        else if (latched.has(v)) latched.delete(v);
-        else latched.add(v);
-        renderValves();
+      b.addEventListener('click', e => {
+        if (byTouch || e.detail > 0) { byTouch = false; return; }
+        toggleLatch();
       });
       box.appendChild(b);
     });
@@ -912,16 +1034,16 @@ const TP = (() => {
 
   const api = {
     outputUntil: -1,
-    S, store, save, serialize, $, ALL_MIDI, modes: {}, toast, SMOKE,
-    noteMenu, myFingering, gradeNote, gradeWait, tempoControl,
+    S, store, save, saveSoon, flushSave, serialize, $, ALL_MIDI, modes: {}, toast, SMOKE,
+    noteMenu, myFingering, gradeNote, gradeWait, holdButton, stepperWheel, tempoControl,
     activity, played, notesMastered, progress, onProgress: fn => progressListeners.push(fn), markDone, doneToday, dayKey,
     LETTERS, NATURAL_PC, ACC_TEXT, SHARPS, MAJOR_FIFTHS, MAJOR_STEPS,
     spell, spellAs, label, flatLabel, fmtFingering, checkFingering, tonicPc, tonicName,
     keyFifths, keySigAcc, shownAccidentals, majorLetters,
     el, stepOf, yOf, stepRange, drawStaff, drawStaffBase, staffStart, accGlyph, useClef, comboCents,
     clef: () => clef,
-    audio, heardTime, preload, playMidi, playPiano, click, makeRun, hz,
-    VALVE_KEYS, held, touched, fingering, renderValves, markAnswer, clearLatched, resetValves,
+    audio, heardTime, preload, playMidi, playSolo, playPiano, click, makeRun, hz,
+    VALVE_KEYS, held, touched, fingering, renderValves, markAnswer, setOpenCue, setValvesLocking, clearLatched, resetValves,
     logValves, fingeringAt, judgeBeat, onValves: fn => valveListeners.push(fn), setSubmitLabel,
     inputTime, graceFor, timingScale, soundAsYouPlay, producedBy,
     inst: () => inst, applyInstrument, tone, SOUND_NAMES, buildInputs, loadSet,

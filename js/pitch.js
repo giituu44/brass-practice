@@ -12,35 +12,108 @@ TP.mic = (() => {
   // Mouthpiece buzzing is rougher than a played note: a looser test for 'has a pitch'.
   let loose = false;
 
+  // Cached scratch & FFT tables per size so live detection does zero per-frame allocations.
+  const scratchByN = new Map();
+  const fftTables = new Map();
+  function getFFT(M) {
+    let t = fftTables.get(M);
+    if (t) return t;
+    const bits = Math.round(Math.log2(M));
+    const rev = new Uint32Array(M);
+    for (let i = 0; i < M; i++) {
+      let r = 0, x = i;
+      for (let b = 0; b < bits; b++) { r = (r << 1) | (x & 1); x >>= 1; }
+      rev[i] = r;
+    }
+    const cos = new Float64Array(M >> 1);
+    const sin = new Float64Array(M >> 1);
+    for (let k = 0; k < M >> 1; k++) {
+      const a = (-2 * Math.PI * k) / M;
+      cos[k] = Math.cos(a);
+      sin[k] = Math.sin(a);
+    }
+    t = { re: new Float64Array(M), im: new Float64Array(M), rev, cos, sin };
+    fftTables.set(M, t);
+    return t;
+  }
+  function fft(t, M) {
+    const { re, im, rev, cos, sin } = t;
+    for (let i = 0; i < M; i++) {
+      const j = rev[i];
+      if (i < j) {
+        let tmp = re[i]; re[i] = re[j]; re[j] = tmp;
+        tmp = im[i]; im[i] = im[j]; im[j] = tmp;
+      }
+    }
+    for (let half = 1, step = M >> 1; half < M; half <<= 1, step >>= 1) {
+      const size = half << 1;
+      for (let i = 0; i < M; i += size) {
+        for (let j = 0, k = 0; j < half; j++, k += step) {
+          const p = i + j, q = p + half;
+          const wr = cos[k], wi = sin[k];
+          const tr = re[q] * wr - im[q] * wi;
+          const ti = re[q] * wi + im[q] * wr;
+          re[q] = re[p] - tr;
+          im[q] = im[p] - ti;
+          re[p] += tr;
+          im[p] += ti;
+        }
+      }
+    }
+  }
+  function getScratch(n, maxLag) {
+    let s = scratchByN.get(n);
+    if (!s) {
+      let M = 1;
+      while (M < n * 2) M <<= 1;
+      s = { x: new Float32Array(n), nsdf: new Float32Array(n), M, fft: getFFT(M) };
+      scratchByN.set(n, s);
+    }
+    if (maxLag + 2 > s.nsdf.length) s.nsdf = new Float32Array(maxLag + 2);
+    return s;
+  }
+
   // Returns { freq, clarity, rms } for a block of samples (freq 0 = no pitch).
   function detect(buf, sr) {
     const n = Math.floor(buf.length / DECIM);
-    const x = new Float32Array(n);
+    const fs = sr / DECIM;
+    const maxLag = Math.min(Math.floor(fs / MIN_HZ), Math.floor(n / 2));
+    const minLag = Math.floor(fs / MAX_HZ);
+    const sc = getScratch(n, maxLag);
+    const x = sc.x;
     let mean = 0;
     for (let i = 0; i < n; i++) {
       let s = 0;
-      for (let j = 0; j < DECIM; j++) s += buf[i * DECIM + j];
+      const base = i * DECIM;
+      for (let j = 0; j < DECIM; j++) s += buf[base + j];
       x[i] = s / DECIM;
       mean += x[i];
     }
     mean /= n;
-    let rms = 0;
-    for (let i = 0; i < n; i++) { x[i] -= mean; rms += x[i] * x[i]; }
-    rms = Math.sqrt(rms / n);
+    let energy = 0;
+    for (let i = 0; i < n; i++) { const v = (x[i] -= mean); energy += v * v; }
+    const rms = Math.sqrt(energy / n);
     if (rms < gate()) return { freq: 0, clarity: 0, rms };
 
-    const fs = sr / DECIM;
-    const maxLag = Math.min(Math.floor(fs / MIN_HZ), Math.floor(n / 2));
-    const minLag = Math.floor(fs / MAX_HZ);
-    // Normalised square difference: 1 = perfectly periodic at that lag.
-    const nsdf = new Float32Array(maxLag + 2);
-    for (let tau = 0; tau <= maxLag + 1; tau++) {
-      let ac = 0, m = 0;
-      for (let i = 0; i < n - tau; i++) {
-        ac += x[i] * x[i + tau];
-        m += x[i] * x[i] + x[i + tau] * x[i + tau];
-      }
-      nsdf[tau] = m ? (2 * ac) / m : 0;
+    // Exact linear autocorrelation via zero-padded radix-2 FFT, plus O(1) incremental denominator m(tau).
+    const { M, fft: t, nsdf } = sc;
+    const { re, im } = t;
+    for (let i = 0; i < n; i++) re[i] = x[i];
+    re.fill(0, n, M);
+    im.fill(0, 0, M);
+    fft(t, M);
+    for (let k = 0; k < M; k++) {
+      re[k] = re[k] * re[k] + im[k] * im[k];
+      im[k] = 0;
+    }
+    fft(t, M); // |X|^2 is real & even-symmetric, so forward FFT / M equals IFFT(|X|^2).
+
+    let m = 2 * energy;
+    nsdf[0] = m > 0 ? 1 : 0;
+    for (let tau = 1; tau <= maxLag + 1; tau++) {
+      const a = x[n - tau], b = x[tau - 1];
+      m -= a * a + b * b;
+      nsdf[tau] = m > 1e-18 ? (2 * (re[tau] / M)) / m : 0;
     }
     // The highest point of each positive lobe (after the first zero crossing)...
     const peaks = [];
@@ -56,11 +129,22 @@ TP.mic = (() => {
       }
     }
     if (lobe >= 0) peaks.push(lobe);
-    const usable = peaks.filter(p => p >= minLag && p < maxLag);
-    if (!usable.length) return { freq: 0, clarity: 0, rms };
+    let top = -Infinity, hasUsable = false;
+    for (let i = 0; i < peaks.length; i++) {
+      const pk = peaks[i];
+      if (pk >= minLag && pk < maxLag) {
+        hasUsable = true;
+        if (nsdf[pk] > top) top = nsdf[pk];
+      }
+    }
+    if (!hasUsable) return { freq: 0, clarity: 0, rms };
     // ...and the first one nearly as good as the best is the period (avoids octave errors).
-    const top = Math.max(...usable.map(p => nsdf[p]));
-    const p = usable.find(q => nsdf[q] >= 0.9 * top);
+    let p = 0;
+    const thresh = 0.9 * top;
+    for (let i = 0; i < peaks.length; i++) {
+      const pk = peaks[i];
+      if (pk >= minLag && pk < maxLag && nsdf[pk] >= thresh) { p = pk; break; }
+    }
     const a = nsdf[p - 1], b = nsdf[p], c = nsdf[p + 1];
     const den = a - 2 * b + c;
     const shift = den ? (a - c) / (2 * den) : 0;

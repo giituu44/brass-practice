@@ -326,6 +326,7 @@
       : '';
   }
 
+  let scrollLayout = null, panOffset = 0, dirtyAnnotations = false;
   const scrolling = () => S.pieceView === 'scroll';
   function hintNotes() {
     if (S.pieceHints === 'always') return tl.notes;
@@ -338,26 +339,40 @@
   function draw() {
     const box = $('pcScore');
     document.querySelectorAll('.tune-report').forEach(e => e.remove());
+    dirtyAnnotations = false;
+    panOffset = 0;
     box.classList.toggle('scroll', scrolling());
     box.classList.toggle('memorize', !!S.pieceMemo);
+    box.classList.remove('smooth-step', 'can-pan', 'panning');
+    box.style.height = '';
+    const hintedList = hintNotes();
     if (scrolling()) {
       // One long line that slides under a fixed play line.
       box.textContent = '';
       const track = document.createElement('div');
       track.className = 'score-track';
       box.appendChild(track);
-      view = SC.render(track, piece, { singleLine: true });
+      view = SC.render(track, piece, { singleLine: true, hints: hintedList.length > 0 });
       box.insertAdjacentHTML('beforeend', '<div class="play-line"></div><div class="hud" id="pcHud"></div>');
       pinClef(box);
-      requestAnimationFrame(() => placeAt(tl.measureStarts[from]));
+      const boxW = box.clientWidth || 700;
+      if (!document.body.classList.contains('stand') && view.height) {
+        const targetScale = boxW < 620 ? 0.86 : 1.04;
+        const svgH = Math.round(Math.max(105, Math.min(220, view.height * targetScale)));
+        view.lines[0].style.height = svgH + 'px';
+        box.style.height = (svgH + 28) + 'px';
+      }
+      computeScrollLayout();
+      placeAt(tl.measureStarts[from]);
     } else {
-      view = SC.render(box, piece, { width: box.clientWidth - 4 });
+      scrollLayout = null;
+      view = SC.render(box, piece, { width: box.clientWidth - 4, hints: hintedList.length > 0 });
     }
     // Fade notes we can't grade; show the practice range.
     for (const n of tl.notes) if (!gradable(n.midi)) for (let i = n.i; i <= n.last; i++) view.setState(i, 'oor');
     // Fingering hints under the notes: always, or fading as you learn the piece (every
     // note for your first two runs, then only the ones you missed last time).
-    const hinted = new Set(hintNotes().map(n => n.i));
+    const hinted = new Set(hintedList.map(n => n.i));
     for (const n of tl.notes) {
       if (!hinted.has(n.i) || !FINGERINGS[n.midi]) continue;
       const mine = S.myFingerings ? TP.myFingering(n.midi) : null;
@@ -379,62 +394,95 @@
     markRange();
     box.querySelectorAll('.mhit').forEach(r => r.addEventListener('click', e => {
       const m = Number(r.dataset.m);
-      if (running) return;
+      if (running || justDragged) return;
       // Click: start from this bar. Shift-click: end here.
       if (e.shiftKey && m >= from) to = m;
       else { from = m; if (to < from) to = piece.measures.length - 1; }
       $('pcFrom').value = from;
       $('pcTo').value = to;
+      panOffset = 0;
+      box.classList.toggle('smooth-step', scrolling());
       markRange();
     }));
   }
-  // Scrolling view: a copy of the opening clef + key + time stays pinned at the left edge,
+  // Scrolling view: a lightweight clef + key + time SVG pinned at the left edge,
   // so you can still read the key once the start has scrolled away.
-  let pin = null, pinW = 0;
+  let pin = null;
   function pinClef(box) {
     pin = null;
-    const svg = view.lines[0], first = view.posOfTick(0);
-    if (!svg || !first) return;
-    const copy = svg.cloneNode(true);
-    copy.removeAttribute('id');
-    copy.querySelectorAll('[id]').forEach(n => n.removeAttribute('id'));
-    copy.querySelectorAll('.mhit').forEach(n => n.remove());
+    if (!view || !view.pinSvg) return;
     pin = document.createElement('div');
     pin.className = 'clef-pin';
     pin.setAttribute('aria-hidden', 'true');
-    pin.appendChild(copy);
+    pin.appendChild(view.pinSvg);
     box.appendChild(pin);
-    pinW = Math.max(0, first.x - 10);
   }
-  function placePin(shift, scale) {
-    if (!pin) return;
-    const w = pinW * scale;
-    pin.style.width = w + 'px';
-    pin.firstChild.style.width = view.width * scale + 'px';
-    pin.classList.toggle('on', shift < -w * 0.6);
-  }
-  // Scrolling view: slide the music so this moment (in ticks) sits on the play line.
-  function placeAt(tick) {
-    if (!scrolling() || !view || !view.lines[0]) return;
-    const p = view.posOfTick(tick);
-    if (!p) return;
-    const svg = view.lines[0];
-    const scale = svg.getBoundingClientRect().width / view.width || 1;
-    // The play line sits 30% in, but always clear of the pinned clef.
-    const box = $('pcScore'), lineX = Math.round(Math.max(box.clientWidth * 0.3, pinW * scale + 36));
+  function computeScrollLayout() {
+    const box = $('pcScore');
+    const track = box.querySelector('.score-track');
+    const svg = view && view.lines[0];
+    if (!scrolling() || !track || !svg) { scrollLayout = null; return; }
+    const boxW = box.clientWidth || 700;
+    const rect = svg.getBoundingClientRect();
+    const svgH = rect.height || parseFloat(svg.style.height) || 150;
+    const scale = rect.width ? rect.width / view.width : svgH / (view.height || 150);
+    const pinCssW = (view.pinW || 0) * scale;
+    const lineX = Math.round(Math.max(boxW * 0.3, pinCssW + 36));
     const pl = box.querySelector('.play-line');
     if (pl) pl.style.left = lineX + 'px';
-    const shift = Math.round(lineX - p.x * scale);
-    svg.parentNode.style.transform = `translateX(${shift}px)`;
-    placePin(shift, scale);
+    if (pin && view.pinSvg) {
+      pin.style.width = pinCssW + 'px';
+      view.pinSvg.style.width = pinCssW + 'px';
+      view.pinSvg.style.height = svgH + 'px';
+    }
+    const firstEnd = tl.measureStarts.length > 1 ? tl.measureStarts[1] : tl.total;
+    const p0 = view.posOfTick(0), p1 = view.posOfTick(firstEnd || SC.TPQ);
+    const pxPerTick = p0 && p1 && firstEnd ? Math.max(0.4, ((p1.x - p0.x) * scale) / firstEnd) : 1.5 * scale;
+    scrollLayout = { box, track, svg, pl, pin, scale, pinCssW, lineX, boxW, pxPerTick, maxPx: view.width * scale, pinOn: false };
+    box.classList.toggle('can-pan', !running && !breathEdit);
   }
-  // Follow the music while it plays: the play line (scrolling) or the playhead bar (page).
-  function follow(r, tStart, startT, spt) {
+  // Scrolling view: slide the music using GPU transform only (zero per-frame layout reads).
+  function placeAt(tick, allowLead = false, startTick = 0) {
+    if (!scrolling() || !view || !scrollLayout) return;
+    const sl = scrollLayout;
+    const p = view.posOfTick(Math.max(0, tick));
+    if (!p) return;
+    let shift;
+    if (allowLead && tick < startTick) {
+      const pStart = view.posOfTick(startTick) || p;
+      const maxLead = Math.min(220, Math.max(60, (sl.boxW - sl.lineX) * 0.45));
+      const leadPx = Math.min(maxLead, (startTick - tick) * sl.pxPerTick);
+      shift = sl.lineX + leadPx - pStart.x * sl.scale;
+    } else {
+      shift = sl.lineX - p.x * sl.scale + (running ? 0 : panOffset);
+    }
+    sl.track.style.transform = `translate3d(${shift.toFixed(2)}px, 0, 0)`;
+    const wantPin = shift < -sl.pinCssW * 0.6;
+    if (sl.pin && wantPin !== sl.pinOn) {
+      sl.pinOn = wantPin;
+      sl.pin.classList.toggle('on', wantPin);
+    }
+  }
+  // Follow the music while it plays: the play line (scrolling) or the playhead bar (page),
+  // and update the highlighted current note in lockstep with the animation frame.
+  function follow(r, tStart, startT, spt, notes = []) {
+    let lastTick = -Infinity, noteCursor = 0;
     const frame = () => {
-      if (!running || running.r !== r) return;
-      const tick = startT + (TP.heardTime() - tStart) / spt;
-      if (scrolling()) placeAt(Math.max(startT, tick));
+      if (!running || running.r !== r || running.ended) return;
+      let tick = startT + (TP.heardTime() - tStart) / spt;
+      if (tick < lastTick) tick = lastTick;
+      lastTick = tick;
+      if (scrolling()) placeAt(tick, true, startT);
       else view.playhead(tick >= startT ? tick : null);
+      if (notes.length) {
+        while (noteCursor < notes.length && notes[noteCursor].start + notes[noteCursor].dur <= tick) noteCursor++;
+        const cur = notes[noteCursor];
+        const curEv = cur && tick >= cur.start ? cur.i : null;
+        if (curEv !== running.lastCurEv) {
+          running.lastCurEv = curEv;
+          view.setCurrent(curEv, !scrolling());
+        }
+      }
       requestAnimationFrame(frame);
     };
     requestAnimationFrame(frame);
@@ -467,6 +515,7 @@
   }
   function markRange() {
     optionsSummary();
+    panOffset = 0;
     const all = from === 0 && to === piece.measures.length - 1;
     $('pcScore').querySelectorAll('.mhit').forEach(r => {
       const m = Number(r.dataset.m);
@@ -507,12 +556,12 @@
       store.pieceTempo = store.pieceTempo || {};
       store.pieceTempo[item.id] = S.pieceBpm;
     }
-    save();
+    TP.saveSoon();
     if (item && remember) renderCoach();
   }
 
   // ---------- playing ----------
-  let running = null;   // { kind, r, notes, results }
+  let running = null, startSeq = 0;   // { kind, r, notes, results }
 
   function selection() {
     const startT = tl.measureStarts[from];
@@ -521,11 +570,16 @@
   }
 
   function stop() {
+    startSeq++;
     if (!running) return;
     running.r && running.r.stop();
     if (running.take) endTake(running.take);
     running = null;
     if (view) { view.setCurrent(null); if (!scrolling()) view.playhead(null); }
+    TP.setOpenCue('');
+    TP.setValvesLocking(false);
+    $('pcScore').classList.remove('smooth-step');
+    $('pcScore').classList.toggle('can-pan', scrolling() && !breathEdit);
     TP.setSubmitLabel('Start');
   }
 
@@ -546,17 +600,32 @@
 
   async function start(kind) {
     stop();
+    const seq = ++startSeq;
     cmp = null;
-    draw();
+    panOffset = 0;
+    const box = $('pcScore');
+    box.classList.remove('smooth-step', 'can-pan', 'panning');
+    if (!view || dirtyAnnotations) draw();
+    else {
+      document.querySelectorAll('.tune-report').forEach(e => e.remove());
+      view.resetRun();
+    }
     const sel = selection();
     if (!sel.notes.length) { say('No notes in that range.'); return; }
     if (kind === 'wait') return startWait(sel);
 
     const ctx = TP.audio();
     TP.logValves();
-    await TP.preload(sel.notes.map(n => n.midi));
+    const preloadList = sel.notes.map(n => n.midi);
+    if (item.partner && S.pieceDuet) {
+      partnerTl = partnerTl || SC.timeline(item.partner);
+      for (const n of partnerTl.notes) preloadList.push(n.midi + keySemis + TP.inst().transpose);
+    }
+    await TP.preload(preloadList);
+    if (seq !== startSeq) return;
     // A duet with your own take of the other part: at the tempo it was recorded at.
     const partnerTake = item.partner && S.pieceDuet && duetTakeId ? await loadPartnerTake(sel) : null;
+    if (seq !== startSeq) return;
     const r = TP.makeRun();
     const spt = 60 / S.pieceBpm / SC.TPQ;               // seconds per tick
     const bt = SC.beatTicks(piece);
@@ -568,35 +637,45 @@
     running = { kind, r, results: [], combo: 0, bars: {}, tune: [], traces: [], missed: [], readings: usingMic() ? [] : null, sel, tStart, spt };
     if (kind === 'play' && usingMic()) running.take = startTake({ tStart, startT: sel.startT, spt });
     TP.setSubmitLabel('Stop');
-    follow(r, tStart, sel.startT, spt);
+    placeAt(sel.startT - countBeats * bt, true, sel.startT);
+    follow(r, tStart, sel.startT, spt, sel.notes);
     hud();
 
+    // Build a lookahead event queue instead of instantiating hundreds of audio nodes & timers up front.
+    const queue = [];
+    const pushAudio = (t, fn) => queue.push({ t, audio: true, fn });
+    const pushCb = (t, fn) => queue.push({ t, audio: false, fn });
+
     for (let b = 0; b < countBeats; b++) {
-      r.click(t0 + b * bt * spt, b === 0);
-      r.at(t0 + b * bt * spt, () => say(String((b % perBar) + 1), 'count'));
+      const btTime = t0 + b * bt * spt;
+      pushAudio(btTime, () => r.click(btTime, b === 0));
+      pushCb(btTime, () => say(String((b % perBar) + 1), 'count'));
     }
-    r.at(tStart - 0.05, () => say(kind === 'listen' ? 'Listen…' : ''));
+    pushCb(tStart - 0.05, () => say(kind === 'listen' ? 'Listen…' : ''));
     if (S.pieceClick || kind === 'listen') {
       // Bar by bar, so a short pickup bar doesn't throw the beat off.
       for (let m = from; m <= to; m++) {
         const ms = tl.measureStarts[m], me = m + 1 < tl.measureStarts.length ? tl.measureStarts[m + 1] : tl.total;
-        for (let t = ms; t < me; t += bt) r.click(tStart + (t - sel.startT) * spt, t === ms);
+        for (let t = ms; t < me; t += bt) {
+          const ct = tStart + (t - sel.startT) * spt;
+          pushAudio(ct, () => r.click(ct, t === ms));
+        }
       }
     }
     const mic = usingMic();
     if (item.acc && S.pieceAcc) {
-      scheduleAccompaniment(r, sel, tStart, spt);
+      enqueueAccompaniment(pushAudio, sel, tStart, spt, r);
       if (mic && !accWarned) { accWarned = true; TP.toast('Piano + mic: use headphones, or the mic will hear the piano.', 6000); }
     }
     // The guide's notes come out of the speakers too: the mic would grade them as yours.
     if (mic && S.pieceGuide && kind === 'play' && !guideWarned) { guideWarned = true; TP.toast('Guide + mic: use headphones, or the mic will hear the guide and count its notes as yours.', 7000); }
     if (!item.acc && !item.duet && S.pieceBacking && S.pieceBacking !== 'none') {
-      scheduleBacking(r, sel, tStart, spt);
+      enqueueBacking(pushAudio, r, sel, tStart, spt);
       if (mic && kind === 'play' && !guideWarned) { guideWarned = true; TP.toast('Backing + mic: use headphones, or the mic will hear it.', 7000); }
     }
     if (item.partner && S.pieceDuet) {
-      if (partnerTake) scheduleTake(r, partnerTake, sel, tStart, spt);
-      else schedulePartner(r, sel, tStart, spt);
+      if (partnerTake) pushAudio(tStart - 0.25, () => scheduleTake(r, partnerTake, sel, tStart, spt));
+      else enqueuePartner(pushAudio, r, sel, tStart, spt);
       if (mic && kind === 'play' && !guideWarned) { guideWarned = true; TP.toast('Duet + mic: use headphones, or the mic will hear the other part.', 7000); }
     }
     sel.notes.forEach((n, k) => {
@@ -604,13 +683,15 @@
       // A repeat of the note before has to be played again, not just held over.
       const again = k > 0 && sel.notes[k - 1].midi === n.midi;
       const dur = n.dur * spt;
-      if (kind === 'listen' || S.pieceGuide) r.play(n.midi, Math.max(0.12, dur * 0.95), t, false);
-      r.at(t, () => view.setCurrent(n.i, !scrolling()));
+      if (kind === 'listen' || S.pieceGuide) pushAudio(t, () => r.play(n.midi, Math.max(0.12, dur * 0.95), t, false));
       if (kind !== 'play' || !gradable(n.midi)) return;
       // Your note sounds as you play it (valves) — unless the guide is already playing it.
-      if (!mic && !S.pieceGuide) TP.soundAsYouPlay(r, t, n.midi, dur, TP.graceFor(dur));
+      if (!mic && !S.pieceGuide) {
+        const grace = TP.graceFor(dur);
+        pushAudio(t - 0.2, () => TP.soundAsYouPlay(r, t, n.midi, dur, grace));
+      }
       const wait = TP.gradeWait(dur, mic);
-      r.at(t + wait, () => {
+      pushCb(t + wait, () => {
         const { grade, played } = TP.gradeNote(t, n.midi, dur, mic, again);
         running.results.push(grade);
         const bar = running.bars[n.m] || (running.bars[n.m] = { bad: 0, n: 0 });
@@ -621,7 +702,7 @@
           running.combo = 0;
           running.missed.push(n.i);
           // Show the right fingering under the note, like a teacher's pencil mark.
-          if (FINGERINGS[n.midi]) view.annotate(n.i, TP.fmtFingering(FINGERINGS[n.midi][0]), 'miss');
+          if (FINGERINGS[n.midi]) { dirtyAnnotations = true; view.annotate(n.i, TP.fmtFingering(FINGERINGS[n.midi][0]), 'miss'); }
           say(missText(n, played), 'bad');
         } else if (++running.combo >= 8 && running.combo % 4 === 0) say(`Combo ${running.combo}`, 'good');
         else if (grade === 'perfect') say('');
@@ -638,7 +719,22 @@
       });
     });
     const end = tStart + (sel.endT - sel.startT) * spt;
-    r.at(end + 0.5, () => finish(kind));
+    pushCb(end + 0.5, () => finish(kind));
+    queue.sort((a, b) => a.t - b.t);
+
+    let qIdx = 0;
+    const pump = () => {
+      if (r.stopped) return;
+      const horizon = ctx.currentTime + 0.35;
+      while (qIdx < queue.length && queue[qIdx].t <= horizon) {
+        const ev = queue[qIdx++];
+        if (ev.audio) ev.fn();
+        else r.at(ev.t, ev.fn);
+      }
+      if (qIdx >= queue.length) clearInterval(r.interval);
+    };
+    pump();
+    r.interval = setInterval(pump, 25);
   }
 
   // ---------- record yourself, then hear it back with the music scrolling along ----------
@@ -714,7 +810,7 @@
     running = { kind: 'replay', r };
     TP.setSubmitLabel('Stop');
     // The music started (tStart - t0) seconds into the recording.
-    follow(r, at + (tk.tStart - tk.t0), tk.startT, tk.spt);
+    follow(r, at + (tk.tStart - tk.t0), tk.startT, tk.spt, tl.notes);
     say('Your take — listen for the notes that wobble or come in late.');
     src.onended = () => {
       if (!running || running.r !== r) return;
@@ -836,7 +932,7 @@
     const r = { stop() { try { src.stop(); } catch (e) { /* done */ } } };
     running = { kind: 'compare', r, which, at, tick, spt: t.spt };
     TP.setSubmitLabel('Stop');
-    follow(r, at, tick, t.spt);
+    follow(r, at, tick, t.spt, tl.notes);
     document.querySelectorAll('.cmp-box [data-k]').forEach(b => b.classList.toggle('primary', b.dataset.k === which));
     src.onended = () => { if (running && running.r === r) { running = null; if (view) view.setCurrent(null); idle(); } };
   }
@@ -950,12 +1046,12 @@
     out.connect(ctx.destination);
     return { stop() { const t = ctx.currentTime; out.gain.cancelScheduledValues(t); out.gain.setTargetAtTime(0.0001, t, 0.05); oscs.forEach(o => { try { o.stop(t + 0.3); } catch (e) { /* done */ } }); } };
   }
-  function scheduleBacking(r, sel, tStart, spt) {
+  function enqueueBacking(pushAudio, r, sel, tStart, spt) {
     const k = backingKey(), tr = TP.inst().transpose;
     // Written pitch class -> a concert note from C3 up.
     const low = pc => 48 + ((pc - tr) % 12 + 12) % 12;
     if (S.pieceBacking === 'drone') {
-      r.add(drone(low(k.tonic), tStart, tStart + (sel.endT - sel.startT) * spt));
+      pushAudio(tStart - 0.15, () => r.add(drone(low(k.tonic), tStart, tStart + (sel.endT - sel.startT) * spt)));
       return;
     }
     // The key's six triads (and, in minor, the major chord on its fifth).
@@ -978,18 +1074,19 @@
       }
       const root = low(best[0]);
       const at = tStart + (t - sel.startT) * spt, len = Math.min(span, sel.endT - t) * spt * 0.95;
-      for (const pc of best) { let m = low(pc); while (m < root) m += 12; r.piano(m, len, at, 0.5); }
+      pushAudio(at, () => { for (const pc of best) { let m = low(pc); while (m < root) m += 12; r.piano(m, len, at, 0.5); } });
     }
   }
 
   // Duets: the other part, on your instrument's sound (concert pitch, following any key change).
   let partnerTl = null;
-  function schedulePartner(r, sel, tStart, spt) {
+  function enqueuePartner(pushAudio, r, sel, tStart, spt) {
     partnerTl = partnerTl || SC.timeline(item.partner);
     for (const n of partnerTl.notes) {
       if (n.start < sel.startT || n.start >= sel.endT) continue;
       const len = Math.max(0.12, Math.min(n.dur, sel.endT - n.start) * spt * 0.95);
-      r.play(n.midi + keySemis + TP.inst().transpose, len, tStart + (n.start - sel.startT) * spt, false, 0.8);
+      const at = tStart + (n.start - sel.startT) * spt;
+      pushAudio(at, () => r.play(n.midi + keySemis + TP.inst().transpose, len, at, false, 0.8));
     }
   }
   // With the mic, after a run: a line through each note you played, showing your pitch
@@ -1019,24 +1116,26 @@
   // Piano accompaniment ("start,dur,midi;..." in ticks, concert pitch), from where the passage starts.
   const accCache = {};
   let accWarned = false, guideWarned = false, takesWarned = false;
-  function scheduleAccompaniment(r, sel, tStart, spt) {
+  function enqueueAccompaniment(pushAudio, sel, tStart, spt, r) {
     const notes = accCache[item.id] || (accCache[item.id] = item.acc.split(';').map(x => x.split(',').map(Number)));
     for (const [st, d, m] of notes) {
       if (st < sel.startT || st >= sel.endT) continue;
       const len = Math.min(d, sel.endT - st) * spt;
-      r.piano(m + keySemis, len, tStart + (st - sel.startT) * spt);
+      const at = tStart + (st - sel.startT) * spt;
+      pushAudio(at, () => r.piano(m + keySemis, len, at));
     }
   }
 
   function finish(kind) {
+    if (running) running.ended = true;
     const res = running ? running.results : [];
     const wasLoop = S.pieceLoop;
     view.setCurrent(null);
     const take = running && running.take;
     if (take) { endTake(take); running.take = null; }
-    if (kind === 'listen') { running = null; idle(); return; }
+    if (kind === 'listen') { running = null; $('pcScore').classList.toggle('can-pan', scrolling() && !breathEdit); idle(); return; }
     const total = res.length;
-    if (!total) { running = null; idle(); return; }
+    if (!total) { running = null; $('pcScore').classList.toggle('can-pan', scrolling() && !breathEdit); idle(); return; }
     const perfect = res.filter(g => g === 'perfect').length, late = res.filter(g => g === 'late').length;
     const pct = Math.round(((perfect + 0.6 * late) / total) * 100);
     // The recording finishes saving a moment later; it's kept with this score.
@@ -1050,6 +1149,7 @@
     const hist = store.pieceHist[item.id] || (store.pieceHist[item.id] = []);
     hist.push({ at: Date.now(), pct, bpm: S.pieceBpm, whole, bars: whole ? null : [from + 1, to + 1] });
     if (hist.length > 60) hist.splice(0, hist.length - 60);
+    if (S.pieceHints === 'fade') dirtyAnnotations = true;
     save();
     if (item.cat === 'Warm-ups') TP.markDone('warmup');
     if (item.sight) TP.markDone('sight');
@@ -1075,6 +1175,7 @@
     if (auditionHook && running) {
       drawTraces(running);
       running = null;
+      $('pcScore').classList.toggle('can-pan', scrolling() && !breathEdit);
       TP.setSubmitLabel('Start');
       auditionHook.finished({ pct, bpm: S.pieceBpm, msg, take });
       return;
@@ -1083,12 +1184,13 @@
       // Tempo trainer: a clean run earns the next one 4 bpm faster.
       if (S.pieceRamp && pct >= 95) { setTempo(S.pieceBpm + 4); msg += ` · clean! → ${S.pieceBpm} bpm`; }
       say(msg + ' · again in 2 s…', pct >= 80 ? 'good' : '');
-      running.r.at(TP.audio().currentTime + 2, () => start(kind));
+      running.r.at(TP.heardTime() + 2, () => start(kind));
       return;
     }
     const tune = running.tune, done = running;
     drawTraces(running);
     running = null;
+    $('pcScore').classList.toggle('can-pan', scrolling() && !breathEdit);
     TP.setSubmitLabel('Start');
     say(msg + '. Space to play again.', pct >= 80 ? 'good' : '');
     if (spot) offerSpot(spot);
@@ -1143,7 +1245,7 @@
   function tuningReport(tune) {
     const byNote = new Map();
     for (const { n, c } of tune) {
-      if (Math.abs(c) >= 15) view.annotate(n.i, (c > 0 ? '+' : '') + c, c > 0 ? 'sharp' : 'flat');
+      if (Math.abs(c) >= 15) { dirtyAnnotations = true; view.annotate(n.i, (c > 0 ? '+' : '') + c, c > 0 ? 'sharp' : 'flat'); }
       const g = byNote.get(n.midi) || { midi: n.midi, n: n, sum: 0, k: 0 };
       g.sum += c; g.k++;
       byNote.set(n.midi, g);
@@ -1221,7 +1323,8 @@
   function startWait(sel) {
     TP.logValves();
     const queue = sel.notes.filter(n => gradable(n.midi));
-    running = { kind: 'wait', queue, k: 0, mistakes: 0, acceptedAt: TP.mic.active ? TP.heardTime() : 0, startedAt: performance.now() };
+    running = { kind: 'wait', queue, k: 0, mistakes: 0, hadValves: false, acceptedAt: TP.mic.active ? TP.heardTime() : 0, startedAt: performance.now() };
+    $('pcScore').classList.toggle('smooth-step', scrolling());
     TP.setSubmitLabel('Check');
     showWait();
   }
@@ -1231,6 +1334,10 @@
       const secs = ((performance.now() - w.startedAt) / 1000).toFixed(0);
       running = null;
       view.setCurrent(null);
+      TP.setOpenCue('');
+      TP.setValvesLocking(false);
+      $('pcScore').classList.remove('smooth-step');
+      $('pcScore').classList.toggle('can-pan', scrolling() && !breathEdit);
       TP.setSubmitLabel('Start');
       say(`Done — ${w.queue.length} notes in ${secs}s with ${w.mistakes} mistake${w.mistakes === 1 ? '' : 's'}. Space to go again.`, w.mistakes ? '' : 'good');
       TP.markDone('piece');
@@ -1240,17 +1347,23 @@
       return;
     }
     const n = w.queue[w.k];
+    w.hadValves = TP.fingering() !== '';
     view.setCurrent(n.i, !scrolling());
     if (scrolling()) placeAt(n.start); else view.playhead(n.start);
-    say(usingMic() ? 'Play the highlighted note.' : 'Finger the highlighted note' + (FINGERINGS[n.midi][0] === '' ? ' (open: press Space)' : ''));
+    const isOpen = FINGERINGS[n.midi] && FINGERINGS[n.midi][0] === '';
+    if (!usingMic() && isOpen) TP.setOpenCue(w.hadValves ? 'Open — release valves or Space' : 'Open — press Space');
+    else TP.setOpenCue('');
+    say(usingMic() ? 'Play the highlighted note.' : 'Finger the highlighted note' + (isOpen ? ' (open: press Space)' : ''));
   }
   function waitAccept() {
     const w = running;
     const n = w.queue[w.k];
     mark(n, 'good');
-    if (S.sound && !usingMic()) TP.playMidi(n.midi, Math.min(1, n.dur * 60 / S.pieceBpm / SC.TPQ + 0.1));
+    if (S.sound && !usingMic()) TP.playSolo(n.midi, Math.min(1, n.dur * 60 / S.pieceBpm / SC.TPQ + 0.1));
     TP.activity();
     w.k++;
+    TP.setValvesLocking(false);
+    TP.setOpenCue('');
     TP.clearLatched();
     TP.markAnswer('');
     showWait();
@@ -1262,7 +1375,7 @@
       w.mistakes++;
       mark(n, 'miss');
       say(`That's ${TP.label(tl.events[n.i])} — ${FINGERINGS[n.midi] ? FINGERINGS[n.midi].map(TP.fmtFingering).join(' or ') : ''}`, 'bad');
-      TP.playMidi(n.midi, 0.9);
+      TP.playSolo(n.midi, 0.9);
       return;
     }
     if (TP.checkFingering(n.midi, TP.fingering()).ok) waitAccept();
@@ -1270,16 +1383,24 @@
       w.mistakes++;
       mark(n, 'miss');
       say(missText(n, TP.fingering()), 'bad');
-      TP.markAnswer(FINGERINGS[n.midi][0]);
+      TP.markAnswer(FINGERINGS[n.midi][0], true);
     }
   }
   let waitTimer = 0;
   TP.onValves(f => {
     clearTimeout(waitTimer);
-    if (!running || running.kind !== 'wait' || usingMic() || f === '') return;
+    TP.setValvesLocking(false);
+    if (!running || running.kind !== 'wait' || usingMic()) return;
+    if (f !== '') running.hadValves = true;
     const n = running.queue[running.k];
     if (!n || !TP.checkFingering(n.midi, f).ok) return;
-    waitTimer = setTimeout(() => { if (running && running.kind === 'wait' && TP.fingering() === f) { TP.markAnswer(''); waitAccept(); } }, 120);
+    if (f === '') {
+      if (!running.hadValves) return;
+      waitTimer = setTimeout(() => { if (running && running.kind === 'wait' && TP.fingering() === '') { TP.markAnswer(''); waitAccept(); } }, 180);
+      return;
+    }
+    TP.setValvesLocking(true);
+    waitTimer = setTimeout(() => { if (running && running.kind === 'wait' && TP.fingering() === f) { TP.setValvesLocking(false); TP.markAnswer(''); waitAccept(); } }, 120);
   });
   TP.mic.on(r => {
     if (!running || running.kind !== 'wait' || !usingMic()) return;
@@ -1302,9 +1423,61 @@
   pieceSel.addEventListener('change', e => { e.target.blur(); if (pieceSel.value) open(pieceSel.value); });
   $('pcMode').addEventListener('change', e => { e.target.blur(); S.pieceMode = e.target.value; save(); stop(); idle(); });
   $('pcView').addEventListener('change', e => { e.target.blur(); S.pieceView = e.target.value; save(); stop(); draw(); idle(); });
-  $('pcSlower').addEventListener('click', () => setTempo(S.pieceBpm - 4));
-  $('pcFaster').addEventListener('click', () => setTempo(S.pieceBpm + 4));
+  TP.holdButton($('pcSlower'), () => setTempo(S.pieceBpm - 4));
+  TP.holdButton($('pcFaster'), () => setTempo(S.pieceBpm + 4));
+  TP.stepperWheel($('pcSlower'), d => setTempo(S.pieceBpm + d));
   $('pcResetTempo').addEventListener('click', () => setTempo(item.piece.tempo || 100));
+
+  // Idle drag & wheel scrubbing in Scrolling view.
+  let drag = null, justDragged = false;
+  const scoreBox = $('pcScore');
+  function clampPan(val) {
+    if (!scrollLayout || !view) return 0;
+    const p = view.posOfTick(tl.measureStarts[from]) || { x: 0 };
+    const baseShift = scrollLayout.lineX - p.x * scrollLayout.scale;
+    const maxShift = scrollLayout.lineX;
+    const minShift = Math.min(0, scrollLayout.boxW * 0.5 - scrollLayout.maxPx);
+    return Math.max(minShift, Math.min(maxShift, baseShift + val)) - baseShift;
+  }
+  scoreBox.addEventListener('wheel', e => {
+    if (running || !scrolling() || breathEdit || !scrollLayout) return;
+    const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+    if (!delta) return;
+    e.preventDefault();
+    scoreBox.classList.remove('smooth-step');
+    panOffset = clampPan(panOffset - delta * 0.85);
+    placeAt(tl.measureStarts[from]);
+  }, { passive: false });
+  scoreBox.addEventListener('pointerdown', e => {
+    if (running || !scrolling() || breathEdit || !scrollLayout) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    drag = { id: e.pointerId, x0: e.clientX, pan0: panOffset, moved: false };
+  });
+  scoreBox.addEventListener('pointermove', e => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dx = e.clientX - drag.x0;
+    if (!drag.moved && Math.abs(dx) > 6) {
+      drag.moved = true;
+      scoreBox.classList.remove('smooth-step');
+      scoreBox.classList.add('panning');
+      try { scoreBox.setPointerCapture(e.pointerId); } catch (err) { /* ok */ }
+    }
+    if (drag.moved) {
+      panOffset = clampPan(drag.pan0 + dx);
+      placeAt(tl.measureStarts[from]);
+    }
+  });
+  const endDrag = e => {
+    if (!drag || e.pointerId !== drag.id) return;
+    if (drag.moved) {
+      justDragged = true;
+      setTimeout(() => { justDragged = false; }, 0);
+    }
+    drag = null;
+    scoreBox.classList.remove('panning');
+  };
+  scoreBox.addEventListener('pointerup', endDrag);
+  scoreBox.addEventListener('pointercancel', endDrag);
   for (const id of ['pcFrom', 'pcTo']) {
     $(id).addEventListener('change', e => {
       e.target.blur();
@@ -1330,6 +1503,7 @@
     breathEdit = !breathEdit;
     $('pcBreaths').textContent = breathEdit ? '✓ Done planning' : '✎ Plan breaths';
     $('pcScore').classList.toggle('breath-edit', breathEdit);
+    $('pcScore').classList.toggle('can-pan', scrolling() && !breathEdit);
     if (breathEdit) { $('pcMore').open = false; sayBreaths(); } else idle();
   });
   $('pcScore').addEventListener('click', e => {
@@ -1382,11 +1556,15 @@
   let resizeTimer = 0;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => { if (!$('panel-pieces').hidden && !running) draw(); }, 200);
+    resizeTimer = setTimeout(() => {
+      if ($('panel-pieces').hidden) return;
+      if (running && scrolling()) { computeScrollLayout(); return; }
+      if (!running) draw();
+    }, 150);
   });
 
   // Called by the import dialog after saving.
-  TP.piecesChanged = id => { TP.piecesLib.fillPieceList(); if (id) open(id); };
+  TP.piecesChanged = id => { TP.piecesLib.fillPieceList(true); if (id) open(id); };
 
   TP.modes.pieces = {
     panel: 'panel-pieces',

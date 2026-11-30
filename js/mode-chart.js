@@ -57,7 +57,14 @@
       const r = el('rect', { x: c.x, y: -120, width: c.w, height: 260, class: 'hit' });
       const title = el('title', {}, `${c.label} — click to hear`);
       r.appendChild(title);
-      r.addEventListener('click', () => TP.playMidi(c.m));
+      let tmr = 0;
+      r.addEventListener('click', () => {
+        svg.querySelectorAll('.hit.playing').forEach(el => el.classList.remove('playing'));
+        r.classList.add('playing');
+        clearTimeout(tmr);
+        tmr = setTimeout(() => r.classList.remove('playing'), 700);
+        TP.playSolo(c.m);
+      });
       svg.appendChild(r);
     }
     return svg;
@@ -79,7 +86,11 @@
     const k = Math.max(0.62, Math.min(1.15, (wrap.clientWidth - 2) / widest));
     for (const s of svgs) s.style.width = Number(s.dataset.width) * k + 'px';
   }
-  window.addEventListener('resize', () => { if (!$('panel-chart').hidden) build(); });
+  let resizeTimer = 0;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => { if (!$('panel-chart').hidden) build(); }, 150);
+  });
 
   TP.modes.chart = {
     panel: 'panel-chart',

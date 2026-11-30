@@ -5,7 +5,7 @@ TP.piecesLib = (() => {
   const { store, $ } = TP;
 
   // ---------- library browser: cards by category, with your best score ----------
-  let libCat = 'All';
+  let libCat = 'All', libCatsKey = '', searchTimer = 0;
   function libEntries() {
     // Method books are listed book by book.
     const out = LIBRARY.map(p => ({ id: p.id, title: p.title, composer: p.composer || '', level: p.level, cat: p.book || p.cat, note: p.note || '' }));
@@ -20,11 +20,18 @@ TP.piecesLib = (() => {
     const fold = t => t.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
     const all = libEntries(), q = fold($('libSearch').value.trim());
     const cats = ['All', ...new Set(all.map(e => e.cat))];
-    $('libChips').innerHTML = cats.map(c => `<button type="button" class="lib-chip${c === libCat ? ' on' : ''}" data-cat="${c}">${c}</button>`).join('');
+    const catsKey = cats.join('\n');
+    if (catsKey !== libCatsKey) {
+      libCatsKey = catsKey;
+      $('libChips').innerHTML = cats.map(c => `<button type="button" class="lib-chip${c === libCat ? ' on' : ''}" data-cat="${c}">${c}</button>`).join('');
+    } else {
+      $('libChips').querySelectorAll('.lib-chip').forEach(b => b.classList.toggle('on', b.dataset.cat === libCat));
+    }
     const shown = all.filter(e => (libCat === 'All' || e.cat === libCat)
       && (!q || fold(e.title + ' ' + e.composer + ' ' + e.cat).includes(q)));
     const list = $('libList');
     list.textContent = '';
+    const frag = document.createDocumentFragment();
     let lastCat = null;
     for (const e of shown) {
       if (libCat === 'All' && e.cat !== lastCat) {
@@ -32,7 +39,7 @@ TP.piecesLib = (() => {
         const h = document.createElement('h3');
         h.className = 'lib-cat';
         h.textContent = e.cat;
-        list.appendChild(h);
+        frag.appendChild(h);
       }
       const rec = store.pieces[e.id];
       const card = document.createElement('button');
@@ -44,12 +51,14 @@ TP.piecesLib = (() => {
         <span class="lib-best">${rec ? `<b>${starsFor(rec.best)}</b> ${rec.best}%` : 'not played yet'}</span></span>`;
       card.querySelector('.lib-title').textContent = e.title;
       card.querySelector('.lib-sub').textContent = e.composer;
-      list.appendChild(card);
+      frag.appendChild(card);
     }
     if (!shown.length) list.innerHTML = '<p class="sub center">Nothing matches. Add your own with ＋ Add music.</p>';
+    else list.appendChild(frag);
   }
   function openLibrary() {
     TP.stopPiece();
+    clearTimeout(searchTimer);
     $('libSearch').value = '';
     libCat = 'All';
     renderLibrary();
@@ -58,7 +67,7 @@ TP.piecesLib = (() => {
     if (cur) cur.scrollIntoView({ block: 'center' });
   }
   $('pcBrowse').addEventListener('click', e => { e.currentTarget.blur(); openLibrary(); });
-  $('libSearch').addEventListener('input', renderLibrary);
+  $('libSearch').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(renderLibrary, 75); });
   $('libChips').addEventListener('click', e => {
     const b = e.target.closest('.lib-chip');
     if (b) { libCat = b.dataset.cat; renderLibrary(); }
@@ -93,7 +102,11 @@ TP.piecesLib = (() => {
   $('pcNext').addEventListener('click', () => step(1));
 
   const pieceSel = $('pcPiece');
-  function fillPieceList() {
+  let filledMyKey = null;
+  function fillPieceList(force = false) {
+    const myKey = store.myPieces.map(p => p.id + ':' + p.title).join('\n');
+    if (!force && pieceSel.options.length && myKey === filledMyKey) return;
+    filledMyKey = myKey;
     pieceSel.textContent = '';
     const group = p => p.book || p.cat;
     const cats = [...new Set(LIBRARY.map(group))];

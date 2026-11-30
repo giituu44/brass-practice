@@ -472,7 +472,13 @@ TP.score = (() => {
       pitched.forEach((s, k) => { s.acc = s.first ? accs[k] : null; });
     });
 
-    const segW = s => 12 + 20 * Math.sqrt(s.v / TPQ) + (s.acc !== null && s.acc !== undefined ? 11 : 0) + (s.dots ? 5 : 0);
+    const segW = s => {
+      const durW = opts.singleLine
+        ? 10 + 13 * (s.v / TPQ) + 11 * Math.sqrt(s.v / TPQ)
+        : 12 + 20 * Math.sqrt(s.v / TPQ);
+      const hintPad = opts.hints && s.v <= 12 ? (opts.singleLine ? 6 : 5) : 0;
+      return durW + hintPad + (s.acc !== null && s.acc !== undefined ? 11 : 0) + (s.dots ? 5 : 0);
+    };
     const mWidth = segs => 18 + segs.reduce((a, s) => a + segW(s), 0);
     const header0 = TP.staffStart(fifths) + 26, header = TP.staffStart(fifths) + 4;
 
@@ -529,7 +535,7 @@ TP.score = (() => {
       const stretch = ln.single ? SPREAD
         : isLast && natural < W * 0.7 ? 1 : (W - 8 - (li === 0 ? header0 : header)) / (natural - (li === 0 ? header0 : header));
 
-      for (const mi of ln.ms) {
+      ln.ms.forEach((mi, idxInLine) => {
         const segs = measures[mi];
         const mx = x;
         const mw = mWidth(segs) * stretch;
@@ -540,6 +546,9 @@ TP.score = (() => {
         // A bar with just one rest the length of the bar: whole rest in the middle.
         const fullRest = segs.length === 1 && segs[0].e.midi === null;
         const placed = [];
+        if (!segs.length) {
+          track.push({ t: mi < tl.measureStarts.length ? tl.measureStarts[mi] : 0, x: mx + 10 * stretch, svg });
+        }
         for (const sg of segs) {
           const w = segW(sg) * stretch;
           const hasAcc = sg.acc !== null && sg.acc !== undefined;
@@ -572,7 +581,11 @@ TP.score = (() => {
           if (p.sg.tieNext) tiePending.push(p);
         }
         x += mw;
-        track.push({ t: mi + 1 < tl.measureStarts.length ? tl.measureStarts[mi + 1] : tl.total, x: x - 4, svg, end: true });
+        // Only mark the end of an SVG line (or piece) in `track`; marking every barline on the
+        // same line creates duplicate timestamps that make the playhead jump at barlines.
+        if (idxInLine === ln.ms.length - 1) {
+          track.push({ t: mi + 1 < tl.measureStarts.length ? tl.measureStarts[mi + 1] : tl.total, x: x - 4, svg, end: true });
+        }
         const final = mi === piece.measures.length - 1;
         if (final) {
           add('line', { x1: x - 6, x2: x - 6, y1: yOf(8), y2: yOf(0), class: 'barline' });
@@ -580,7 +593,7 @@ TP.score = (() => {
         } else {
           add('line', { x1: x, x2: x, y1: yOf(8), y2: yOf(0), class: 'barline' });
         }
-      }
+      });
     });
 
     // Ties: pair each "tie to next" with the following note of the same pitch.
@@ -727,24 +740,51 @@ TP.score = (() => {
     let headOn = null;
     const annots = new Map();
 
-    let current = null;
+    // Lightweight pinned clef+key+time SVG for Scrolling view (never clones the full score).
+    const pinW = track.length ? Math.max(0, track[0].x - 10) : header0;
+    let pinSvg = null;
+    if (opts.singleLine && pinW > 0) {
+      pinSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      pinSvg.setAttribute('class', 'score-pin-svg');
+      pinSvg.setAttribute('viewBox', `0 ${top} ${pinW} ${bottom - top}`);
+      TP.drawStaffBase(pinSvg, pinW + 6, fifths);
+      const tx = TP.staffStart(fifths) + 10;
+      pinSvg.appendChild(el('text', { x: tx, y: yOf(4) - 2, 'font-size': 23, 'text-anchor': 'middle', class: 'timesig' }, piece.beats));
+      pinSvg.appendChild(el('text', { x: tx, y: yOf(0) - 2, 'font-size': 23, 'text-anchor': 'middle', class: 'timesig' }, piece.beatType));
+    }
+
+    function ensureLineVisible(svg) {
+      if (!svg) return;
+      const box = container.getBoundingClientRect(), r = svg.getBoundingClientRect();
+      if (r.top < box.top + 4 || r.bottom > box.bottom - 18) {
+        const target = Math.max(0, container.scrollTop + (r.top - box.top) - 10);
+        if (container.scrollTo) container.scrollTo({ top: target, behavior: 'smooth' });
+        else container.scrollTop = target;
+      }
+    }
+
+    let current = null, lastCurSvg = null;
     return {
       lines: lineEls,
       width: W,
+      height: bottom - top,
+      pinW,
+      pinSvg,
       posOfTick,
       // Move the playhead bar to a moment (or hide it with null).
       playhead(t, scroll = true) {
-        if (headOn) heads.get(headOn).setAttribute('x', -10);
-        headOn = null;
-        if (t === null) return;
+        if (t === null) {
+          if (headOn) heads.get(headOn).setAttribute('x', -10);
+          headOn = null;
+          return;
+        }
         const p = posOfTick(t);
         if (!p) return;
+        const lineChanged = p.svg !== headOn;
+        if (lineChanged && headOn) heads.get(headOn).setAttribute('x', -10);
         heads.get(p.svg).setAttribute('x', p.x - 1.5);
         headOn = p.svg;
-        if (scroll) {
-          const box = container.getBoundingClientRect(), r = p.svg.getBoundingClientRect();
-          if (r.top < box.top || r.bottom > box.bottom) container.scrollTop += r.top - box.top - 8;
-        }
+        if (scroll && lineChanged) ensureLineVisible(p.svg);
       },
       // Write something under a note (e.g. the right fingering for a missed note).
       annotate(ev, text, cls = '') {
@@ -767,6 +807,27 @@ TP.score = (() => {
           if (mark && e && e.midi !== null) {
             const at = evX.get(ev);
             g.appendChild(el('text', { x: at.x, y: Math.min(yOf(stepOf(e)) - 12, yOf(10)), 'font-size': 12, 'text-anchor': 'middle', class: 'state-mark' }, mark));
+          }
+        }
+      },
+      // Clear run grading/marks/traces in place without rebuilding the SVG DOM.
+      resetRun() {
+        this.setCurrent(null, false);
+        this.playhead(null, false);
+        this.clearTraces();
+        for (const s of lineEls) s.querySelectorAll('.breath.unplanned').forEach(n => n.remove());
+        for (const [ev, elAnnot] of [...annots.entries()]) {
+          if (elAnnot.classList.contains('miss') || elAnnot.classList.contains('sharp') || elAnnot.classList.contains('flat')) {
+            elAnnot.remove();
+            annots.delete(ev);
+          }
+        }
+        for (const [ev, gs] of evEls.entries()) {
+          for (const g of gs) {
+            if (g.classList.contains('oor')) continue;
+            g.setAttribute('class', 'sc-ev');
+            const old = g.querySelector('.state-mark');
+            if (old) old.remove();
           }
         }
       },
@@ -813,12 +874,12 @@ TP.score = (() => {
         const prev = current;
         current = ev;
         if (prev !== null) for (const g of evEls.get(prev) || []) g.classList.remove('current');
-        if (ev === null) return;
+        if (ev === null) { lastCurSvg = null; return; }
         for (const g of evEls.get(ev) || []) g.classList.add('current');
         const at = evX.get(ev);
-        if (scroll && at) {
-          const box = container.getBoundingClientRect(), r = at.svg.getBoundingClientRect();
-          if (r.top < box.top || r.bottom > box.bottom) container.scrollTop += r.top - box.top - 8;
+        if (scroll && at && at.svg !== lastCurSvg) {
+          lastCurSvg = at.svg;
+          ensureLineVisible(at.svg);
         }
       },
       clear() { for (const ev of evEls.keys()) this.setState(ev, ''); },

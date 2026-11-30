@@ -8,7 +8,7 @@
 // over when you reload (the app offers to); then the old caches are deleted.
 // tools/check.ps1 sets these two versions from the files' contents, so a change to any of
 // them makes a new version.
-const SHELL_VERSION = '221d6ba7d5';
+const SHELL_VERSION = '10d57eed19';
 const SOUNDS_VERSION = 'b26f54a61e';
 // Several GitHub Pages sites share one origin (and so one set of caches): ours are prefixed.
 const PREFIX = 'brass-practice-';

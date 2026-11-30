@@ -78,6 +78,8 @@
   }));
 
   // Keyboard: J K L ; are valves (held like real ones); everything else goes to the mode.
+  // Track by physical key code so pressing Shift mid-hold (e.g. ; -> :) never leaves a valve stuck.
+  const downCodes = new Map();
   document.addEventListener('keydown', e => {
     if (document.querySelector('dialog[open]') || e.ctrlKey || e.metaKey || e.altKey) return;
     // Typing in a text box (the journal) is just typing; and Space or Enter on a button
@@ -99,19 +101,25 @@
     if (k === '?') { e.preventDefault(); openHelp(); return; }
     if (active.valves && TP.VALVE_KEYS[k]) {
       e.preventDefault();
-      if (!e.repeat) { TP.held.add(TP.VALVE_KEYS[k]); TP.renderValves(); }
+      if (!e.repeat) {
+        const v = TP.VALVE_KEYS[k];
+        if (e.code) downCodes.set(e.code, v);
+        TP.held.add(v);
+        TP.renderValves();
+      }
       return;
     }
-    if (e.repeat && (k === ' ' || k === 'enter')) { e.preventDefault(); return; }
+    if (e.repeat && (k === ' ' || key === 'Enter')) { e.preventDefault(); return; }
     if (k === 'escape' && TP.standMode && TP.standMode.on()) { e.preventDefault(); TP.standMode.set(false); return; }
     if (k === 'f' && !(active.valves && TP.VALVE_KEYS[k])) { e.preventDefault(); TP.standMode.toggle(); return; }
     if (safely(tabName(S.tab), () => active.key(k, e))) e.preventDefault();
   });
   document.addEventListener('keyup', e => {
-    const v = TP.VALVE_KEYS[e.key.toLowerCase()];
+    const v = (e.code && downCodes.get(e.code)) || TP.VALVE_KEYS[e.key.toLowerCase()];
+    if (e.code) downCodes.delete(e.code);
     if (v) { TP.held.delete(v); TP.renderValves(); }
   });
-  window.addEventListener('blur', () => { TP.held.clear(); TP.touched.clear(); TP.renderValves(); });
+  window.addEventListener('blur', () => { downCodes.clear(); TP.held.clear(); TP.touched.clear(); TP.renderValves(); });
 
   // The control last focused by a click or tap (not by Tab).
   let mouseFocused = null;
@@ -249,13 +257,15 @@
     try { await TP.mic.start(); return true; } catch (e) { $('micMeterTxt').textContent = TP.micError(e); return false; }
   }
   const dB = rms => Math.max(0, Math.min(1, (20 * Math.log10(Math.max(rms, 1e-6)) + 66) / 60));
+  let lastGateLeft = '';
   TP.mic.on(r => {
     if (!dlg.open) return;
     if (r.midi !== null && !S.micTested) { S.micTested = true; save(); }
     const playing = r.rms >= TP.mic.gate();
-    $('micMeter').style.width = dB(r.rms) * 100 + '%';
+    $('micMeter').style.transform = `scaleX(${dB(r.rms).toFixed(3)})`;
     $('micMeter').classList.toggle('quiet', !playing);
-    $('micMeterGate').style.left = dB(TP.mic.gate()) * 100 + '%';
+    const gateLeft = dB(TP.mic.gate()) * 100 + '%';
+    if (gateLeft !== lastGateLeft) { lastGateLeft = gateLeft; $('micMeterGate').style.left = gateLeft; }
     if (!micCal) {
       $('micMeterTxt').textContent = r.midi !== null ? `Hearing ${TP.label(TP.spell(r.midi, 'flats'))} — good.`
         : playing ? 'Hearing sound, but no clear note.' : 'Quiet. Play a note: the bar should pass the line.';
@@ -264,7 +274,7 @@
   $('micTestBtn').addEventListener('click', async () => {
     if (TP.mic.active && $('micTestBtn').dataset.mine) {
       TP.mic.stop(); delete $('micTestBtn').dataset.mine;
-      $('micTestBtn').textContent = 'Test mic'; $('micMeter').style.width = '0'; $('micMeterTxt').textContent = '';
+      $('micTestBtn').textContent = 'Test mic'; $('micMeter').style.transform = 'scaleX(0)'; $('micMeterTxt').textContent = '';
       return;
     }
     if (!TP.mic.active && await micOn()) { $('micTestBtn').dataset.mine = '1'; $('micTestBtn').textContent = 'Stop test'; }
@@ -317,7 +327,7 @@
   dlg.addEventListener('close', () => {
     $('micCalBox').hidden = true;
     if ($('micTestBtn').dataset.mine) { delete $('micTestBtn').dataset.mine; $('micTestBtn').textContent = 'Test mic'; if (!micStillNeeded()) TP.mic.stop(); }
-    $('micMeter').style.width = '0';
+    $('micMeter').style.transform = 'scaleX(0)';
     $('micMeterTxt').textContent = '';
   });
   dlg.addEventListener('keydown', e => {
@@ -441,6 +451,10 @@
   }
 
   // ---------- microphone input ----------
+  let lastMicLive = '';
+  function setMicLive(txt) {
+    if (txt !== lastMicLive) { lastMicLive = txt; $('micLive').textContent = txt; }
+  }
   function renderInput() {
     const mic = S.input === 'mic';
     $('micBtn').classList.toggle('on', mic);
@@ -448,8 +462,7 @@
     $('keysSeg').classList.toggle('on', !mic);
     $('keysSeg').setAttribute('aria-pressed', !mic);
     valvePanel.classList.toggle('mic', mic);
-    if (!mic) $('micLive').textContent = 'Mic';
-    else if (!TP.mic.active) $('micLive').textContent = 'Mic';
+    if (!mic || !TP.mic.active) setMicLive('Mic');
   }
   async function setInput(mode) {
     if (mode === 'mic') {
@@ -473,10 +486,10 @@
   $('keysSeg').addEventListener('click', () => { if (S.input === 'mic') setInput('valves'); });
   TP.mic.on(r => {
     if (S.input !== 'mic') return;
-    if (r.midi === null) { $('micLive').textContent = '…'; return; }
+    if (r.midi === null) { setMicLive('…'); return; }
     if (!S.micTested) { S.micTested = true; save(); }
     const n = TP.spell(r.midi, 'flats');
-    $('micLive').textContent = TP.label(n) + (Math.abs(r.cents) > 15 ? (r.cents > 0 ? ' ↑' : ' ↓') : '');
+    setMicLive(TP.label(n) + (Math.abs(r.cents) > 15 ? (r.cents > 0 ? ' ↑' : ' ↓') : ''));
   });
 
   // ---------- hands-free start: with the mic, a short note starts the exercise ----------

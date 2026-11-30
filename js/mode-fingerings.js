@@ -61,7 +61,7 @@
     s.ms = s.seen === 1 ? ms : s.ms * 0.7 + ms * 0.3;
     s.last = Date.now();
     store.notes[midi] = s;
-    save();
+    TP.saveSoon();
   }
 
   // Weak and slow notes come up more often, and so do notes you haven't seen for a
@@ -106,25 +106,42 @@
     renderScore();
   }
 
-  function renderGrid() {
-    const grid = $('noteGrid');
-    grid.textContent = '';
-    for (const m of range()) {
-      const s = store.notes[m];
-      const cell = document.createElement('div');
-      let cls = 'cell', pct = '–';
-      if (s) {
-        pct = Math.round(s.ema * 100) + '%';
-        cls += s.ema >= 0.85 ? ' strong' : s.ema >= 0.6 ? ' ok' : ' weak';
-        cell.title = `${s.correct}/${s.seen} correct overall · ~${(s.ms / 1000).toFixed(1)}s`;
-      } else {
-        cell.title = 'Not practiced yet';
-      }
-      cell.className = cls;
-      cell.innerHTML = `<b>${TP.label(spellNote(m))}</b><span>${pct}</span>`;
-      grid.appendChild(cell);
+  const grid = $('noteGrid');
+  const gridFold = grid && grid.closest ? grid.closest('details') : null;
+  let gridBuilt = false, gridDirty = true;
+  function fillCell(cell, m) {
+    const s = store.notes[m];
+    let cls = 'cell', pct = '–';
+    if (s) {
+      pct = Math.round(s.ema * 100) + '%';
+      cls += s.ema >= 0.85 ? ' strong' : s.ema >= 0.6 ? ' ok' : ' weak';
+      cell.title = `${s.correct}/${s.seen} correct overall · ~${(s.ms / 1000).toFixed(1)}s`;
+    } else {
+      cell.title = 'Not practiced yet';
     }
+    cell.className = cls;
+    cell.dataset.midi = m;
+    cell.innerHTML = `<b>${TP.label(spellNote(m))}</b><span>${pct}</span>`;
   }
+  function renderGrid(midiOnly = null) {
+    if (!grid) return;
+    if (gridFold && !gridFold.open) { gridDirty = true; return; }
+    if (midiOnly !== null && gridBuilt && !gridDirty) {
+      const cell = grid.querySelector(`.cell[data-midi="${midiOnly}"]`);
+      if (cell) { fillCell(cell, midiOnly); return; }
+    }
+    grid.textContent = '';
+    const frag = document.createDocumentFragment();
+    for (const m of range()) {
+      const cell = document.createElement('div');
+      fillCell(cell, m);
+      frag.appendChild(cell);
+    }
+    grid.appendChild(frag);
+    gridBuilt = true;
+    gridDirty = false;
+  }
+  if (gridFold) gridFold.addEventListener('toggle', () => { if (gridFold.open && gridDirty) renderGrid(); });
 
   // Ear training hides the note until it's been answered.
   const hidden = state => S.fEar && !state && q;
@@ -138,6 +155,22 @@
     TP.useClef(was);
     svg.setAttribute('aria-label', !q ? 'Staff' : hidden(state) ? 'A hidden note: listen to it' : `Note: ${TP.label(q)}`);
   }
+  // Update note grading class & mark in place without tearing down the staff SVG.
+  function setNoteState(state) {
+    const g = svg.querySelector('g.note');
+    if (S.fEar || !g || !q) { draw(state); return; }
+    g.setAttribute('class', 'note' + (state ? ' ' + state : ''));
+    const old = g.querySelector('.state-mark');
+    if (old) old.remove();
+    if (state === 'wrong') {
+      const rd = reading(), was = TP.useClef(rd.clef);
+      const x = fifths() ? 180 : 150;
+      const y = TP.yOf(TP.stepOf(q));
+      const markY = Math.min(y - 13, TP.yOf(10));
+      TP.useClef(was);
+      g.appendChild(TP.el('text', { x, y: markY, 'font-size': 13, 'text-anchor': 'middle', class: 'state-mark' }, '×'));
+    }
+  }
   // The note's name, unless that would give the answer away.
   const nameText = () => (S.showName && !S.fEar ? TP.label(q) : ' ');
   function say(text, cls = '') {
@@ -146,11 +179,15 @@
   }
 
   // ---------- self-paced and auto ----------
-  // Flow: 'asking' -> (correct) 'done' -> next, or (wrong) 'reviewing' -> Space -> next
-  let q = null, phase = 'asking', shownAt = 0, timer = 0, autoTimer = 0, active = false;
+  // Flow: 'asking' -> (correct) 'done' -> next, or (wrong) 'reviewing' -> Space or finger -> next
+  let q = null, phase = 'asking', shownAt = 0, timer = 0, autoTimer = 0, reviewTimer = 0, active = false, hadValves = false;
 
   function next() {
     clearTimeout(timer);
+    clearTimeout(autoTimer);
+    clearTimeout(reviewTimer);
+    TP.setValvesLocking(false);
+    TP.setOpenCue('');
     phase = 'asking';
     TP.resetValves();
     q = spellNote(pickMidi(q && q.midi));
@@ -159,18 +196,24 @@
     say(S.fEar ? (usingMic() ? 'Listen, then play it back.' : 'Listen, then finger the note you heard. H plays it again.') : '');
     shownAt = performance.now();
     shownHeard = TP.mic.active ? TP.heardTime() + (S.fEar ? 1.3 : 0) : 0;
-    if (S.autoplay || S.fEar) TP.playMidi(q.midi);
-    // Already holding the right valves for the new note? That counts too.
-    if (S.fMode === 'auto' && !usingMic()) checkAuto(TP.fingering(), 300);
+    if (S.autoplay || S.fEar) TP.playSolo(q.midi);
+    const curF = TP.fingering();
+    hadValves = curF !== '';
+    if (S.fMode === 'auto' && !usingMic()) {
+      const isOpen = TP.checkFingering(q.midi, '').ok;
+      if (curF !== '' && TP.checkFingering(q.midi, curF).ok) checkAuto(curF, 420);
+      else if (isOpen) TP.setOpenCue(hadValves ? 'Open — release valves or Space' : 'Open — press Space');
+    }
   }
 
   const usingMic = () => S.input === 'mic';
 
   function submit() {
     if (S.fMode === 'timed') { timed ? stopTimed() : startTimed(); return; }
-    if (phase === 'reviewing') { next(); return; }
+    if (phase === 'done' || phase === 'reviewing') { next(); return; }
     if (phase !== 'asking') return;
     clearTimeout(autoTimer);
+    TP.setValvesLocking(false);
     if (usingMic()) { grade(false, null); return; }   // Space with the mic = show me the answer
     const ans = TP.fingering();
     grade(TP.checkFingering(q.midi, ans).ok, ans);
@@ -178,13 +221,17 @@
 
   // ans: the fingering played, or null when the answer came from the mic.
   function grade(ok, ans) {
+    clearTimeout(autoTimer);
+    clearTimeout(reviewTimer);
+    TP.setValvesLocking(false);
+    TP.setOpenCue('');
     const { valid, shown } = TP.checkFingering(q.midi, '');
     const ms = performance.now() - shownAt;
     record(q.midi, ok, ms);
     tally(ok, ms);
     noteName.textContent = TP.label(q);
     // With the mic, you just heard yourself — no need for the app to play it too.
-    if (S.sound && !usingMic()) TP.playMidi(q.midi);
+    if (S.sound && !usingMic()) TP.playSolo(q.midi);
 
     if (ok) {
       if (ans === null) {
@@ -193,19 +240,19 @@
         const others = valid.filter(f => f !== ans).map(TP.fmtFingering);
         say(`✓ ${TP.fmtFingering(ans)}` + (others.length ? ` (also: ${others.join(', ')})` : ''), 'good');
       }
-      draw('correct');
+      setNoteState('correct');
       phase = 'done';
-      timer = setTimeout(next, S.fMode === 'auto' || ans === null ? 450 : 700);
+      timer = setTimeout(next, S.fMode === 'auto' || ans === null ? 380 : 650);
     } else {
       const played = ans === null ? '' : `You played ${TP.fmtFingering(ans)} — `;
-      say(`✗ ${played}${TP.label(q)} is ${shown.map(TP.fmtFingering).join(' or ')}. Press Space to continue.`, 'bad');
-      draw('wrong');
-      if (ans === null) TP.playMidi(q.midi);  // hear how it should sound
-      TP.markAnswer(valid[0]);
+      say(`✗ ${played}${TP.label(q)} is ${shown.map(TP.fmtFingering).join(' or ')}. Press Space or finger the answer.`, 'bad');
+      setNoteState('wrong');
+      if (ans === null) TP.playSolo(q.midi);  // hear how it should sound
+      TP.markAnswer(valid[0], true);
       phase = 'reviewing';
     }
     TP.clearLatched();
-    renderGrid();
+    renderGrid(q.midi);
   }
 
   // Mic: the note counts once it's been sounding steadily for a moment
@@ -218,40 +265,104 @@
 
   // Auto: accept as soon as the right valves are held (briefly, so passing
   // through a combination on the way to another doesn't count). Open notes
-  // have no valves to hold, so those still take a Space.
+  // also accept on valve release if you came from a pressed fingering.
   function checkAuto(f, delay = 120) {
     clearTimeout(autoTimer);
-    if (!active || S.fMode !== 'auto' || usingMic() || phase !== 'asking' || !q || f === '') return;
+    TP.setValvesLocking(false);
+    if (!active || S.fMode !== 'auto' || usingMic() || phase !== 'asking' || !q) return;
+    if (f === '') {
+      if (!TP.checkFingering(q.midi, '').ok) return;
+      if (!hadValves) { TP.setOpenCue('Open — press Space'); return; }
+      TP.setOpenCue('Open — holding…');
+      autoTimer = setTimeout(() => {
+        if (phase === 'asking' && TP.fingering() === '') submit();
+      }, 180);
+      return;
+    }
     if (!TP.checkFingering(q.midi, f).ok) return;
+    TP.setValvesLocking(true);
     autoTimer = setTimeout(() => {
-      if (phase === 'asking' && TP.fingering() === f) submit();
+      if (phase === 'asking' && TP.fingering() === f) { TP.setValvesLocking(false); submit(); }
     }, delay);
   }
-  TP.onValves(f => checkAuto(f));
+  TP.onValves(f => {
+    if (!active || usingMic() || S.fMode === 'timed' || !q) return;
+    if (phase === 'reviewing') {
+      clearTimeout(reviewTimer);
+      TP.setValvesLocking(false);
+      if (f !== '' && TP.checkFingering(q.midi, f).ok) {
+        TP.setValvesLocking(true);
+        reviewTimer = setTimeout(() => {
+          if (phase === 'reviewing' && TP.fingering() === f) { TP.setValvesLocking(false); TP.markAnswer(''); next(); }
+        }, 160);
+      }
+      return;
+    }
+    if (phase !== 'asking') return;
+    if (f !== '') hadValves = true;
+    if (S.fMode === 'auto') checkAuto(f);
+  });
 
   // ---------- timed ----------
-  let timed = null;
+  let timed = null, flashTimer = 0;
+  const beatsDots = $('fBeatsDots');
+  const stageMain = $('panel-fingerings') ? $('panel-fingerings').querySelector('.stage-main') : null;
+  function renderBeatDots(activeIdx = -1, countIn = false) {
+    if (!beatsDots) return;
+    const n = countIn ? 4 : S.fBeats;
+    if (beatsDots.children.length !== n) {
+      beatsDots.innerHTML = '<span class="dot"></span>'.repeat(n);
+    }
+    [...beatsDots.children].forEach((d, i) => {
+      d.classList.toggle('first', i === 0);
+      d.classList.toggle('on', i === activeIdx);
+    });
+  }
+  function flashStage(ok) {
+    if (!stageMain) return;
+    clearTimeout(flashTimer);
+    stageMain.classList.remove('flash-good', 'flash-bad');
+    void stageMain.offsetWidth;
+    stageMain.classList.add(ok ? 'flash-good' : 'flash-bad');
+    flashTimer = setTimeout(() => stageMain.classList.remove('flash-good', 'flash-bad'), 260);
+  }
 
-  function startTimed() {
+  async function startTimed() {
     stopTimed();
     const ctx = TP.audio();
     TP.logValves();
     const r = TP.makeRun();
     timed = r;
-    let next = ctx.currentTime + 0.3, beat = -4;   // one bar of count-in
     q = null;
     draw();
     noteName.textContent = ' ';
+    TP.setOpenCue('');
     TP.setSubmitLabel('Stop');
+    renderBeatDots(-1, true);
+    await TP.preload(range());
+    if (timed !== r) return;
+    const spb = 60 / S.fTempo;
+    let nextBeat = ctx.currentTime + 0.3, beat = -4;   // one bar of count-in
     const tick = () => {
-      while (next < ctx.currentTime + 0.15) {
-        const t = next, b = beat;
-        r.click(t, ((b % 4) + 4) % 4 === 0);
-        if (b < 0) r.at(t, () => say(`${b + 5}`, 'count'));
-        else if (b % S.fBeats === 0) r.at(t, () => onBeat(t));
-        next += 60 / S.fTempo;
+      if (timed !== r) return;
+      while (nextBeat < ctx.currentTime + 0.25) {
+        const t = nextBeat, b = beat;
+        const accent = b < 0 ? ((b % 4) + 4) % 4 === 0 : (b % S.fBeats) === 0;
+        r.click(t, accent);
+        if (b < 0) {
+          r.at(t, () => { say(`${b + 5}`, 'count'); renderBeatDots(b + 4, true); });
+        } else {
+          const sub = b % S.fBeats;
+          r.at(t, () => {
+            renderBeatDots(sub, false);
+            if (sub === 0) showTimedNote(t, spb, r);
+          });
+        }
+        nextBeat += spb;
         beat++;
       }
+      if (r.nodes.length > 16) r.nodes.splice(0, r.nodes.length - 16);
+      if (r.timers.length > 32) r.timers.splice(0, r.timers.length - 32);
     };
     tick();
     r.interval = setInterval(tick, 25);
@@ -261,36 +372,42 @@
     if (!timed) return;
     timed.stop();
     timed = null;
+    renderBeatDots(-1, false);
     TP.setSubmitLabel(S.fMode === 'timed' ? 'Start' : 'Submit');
     if (S.fMode === 'timed') say('Press Space to start.');
   }
 
-  // On each new-note beat: grade the previous note by what's held right on the
-  // beat (a hair of slack for timing), then show the next one.
-  function onBeat(t) {
-    if (q) {
-      let ok, from;
-      if (usingMic()) {
-        from = TP.mic.heard(q.midi, shownAt + 0.1, t + 0.1);
-        ok = from !== null;
-      } else {
-        const at = TP.fingeringAt(t + 0.06);
-        ok = TP.checkFingering(q.midi, at.f).ok;
-        from = at.t;
-      }
-      const { shown } = TP.checkFingering(q.midi, '');
-      const ms = ok ? Math.max(0, (from - shownAt) * 1000) : S.fBeats * 60000 / S.fTempo;
-      record(q.midi, ok, ms);
-      tally(ok, ms);
-      if (ok) say(`✓ ${TP.label(q)}`, 'good');
-      else say(`✗ ${TP.label(q)} is ${shown.map(TP.fmtFingering).join(' or ')}`, 'bad');
-      renderGrid();
-    }
-    q = spellNote(pickMidi(q && q.midi));
+  // Show a new timed note on beat 1 and schedule its grade after its full beat span + grace.
+  function showTimedNote(t, spb, r) {
+    const note = spellNote(pickMidi(q && q.midi));
+    q = note;
     shownAt = t;
     draw();
     noteName.textContent = nameText();
-    if (S.autoplay || S.fEar) TP.playMidi(q.midi, Math.min(1.3, S.fBeats * 60 / S.fTempo));
+    if (S.autoplay || S.fEar) TP.playSolo(note.midi, Math.min(1.3, S.fBeats * spb));
+    const dur = S.fBeats * spb;
+    const due = t + dur;
+    const grace = usingMic() ? 0.1 : Math.min(0.09, TP.graceFor(dur));
+    r.at(due + grace, () => {
+      if (timed !== r) return;
+      let ok, from;
+      if (usingMic()) {
+        from = TP.mic.heard(note.midi, t + 0.1, due + 0.1);
+        ok = from !== null;
+      } else {
+        const at = TP.fingeringAt(due + grace);
+        ok = TP.checkFingering(note.midi, at.f).ok;
+        from = at.t;
+      }
+      const { shown } = TP.checkFingering(note.midi, '');
+      const ms = ok ? Math.max(0, (from - t) * 1000) : dur * 1000;
+      record(note.midi, ok, ms);
+      tally(ok, ms);
+      if (ok) say(`✓ ${TP.label(note)}`, 'good');
+      else say(`✗ ${TP.label(note)} is ${shown.map(TP.fmtFingering).join(' or ')}`, 'bad');
+      flashStage(ok);
+      renderGrid(note.midi);
+    });
   }
 
   // ---------- controls ----------
@@ -315,6 +432,10 @@
     $('fBeats').value = S.fBeats;
     setTempo(S.fTempo);
     $('fTimedOpts').hidden = S.fMode !== 'timed';
+    if (beatsDots) {
+      beatsDots.hidden = S.fMode !== 'timed';
+      if (S.fMode === 'timed') renderBeatDots(-1, false);
+    }
     $('fHint').textContent = usingMic() ? {
       self: 'Play the note on your tuba — it moves on when it hears it. Space shows the answer.',
       auto: 'Play the note on your tuba — it moves on when it hears it. Space shows the answer.',
@@ -370,15 +491,19 @@
       active = false;
       clearTimeout(timer);
       clearTimeout(autoTimer);
+      clearTimeout(reviewTimer);
+      clearTimeout(flashTimer);
+      TP.setValvesLocking(false);
+      TP.setOpenCue('');
       stopTimed();
       if (phase === 'done') q = null; // answered: fresh note on return
       TP.setSubmitLabel('Submit');
     },
-    settingsChanged() { renderGrid(); start(); },
+    settingsChanged() { gridDirty = true; renderGrid(); start(); },
     autoStart: () => S.fMode === 'timed' && !timed,
     preloadNotes: range,
     submit,
-    hear() { if (q) TP.playMidi(q.midi); },
+    hear() { if (q) TP.playSolo(q.midi); },
     key(k) {
       if (k === ' ' || k === 'enter') { submit(); return true; }
       if (k === 'h') { this.hear(); return true; }

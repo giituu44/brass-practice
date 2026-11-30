@@ -76,7 +76,7 @@
     $('intNote').textContent = nameOf(m);
     $('intFing').textContent = TP.fmtFingering(f) + (f !== mainF(m) ? ' (alternate)' : '');
     $('intMsg').textContent = `Note ${run.k + 1} of ${run.notes.length} — play it and hold it steady.`;
-    $('intNeedle').style.left = '50%';
+    $('intRail').style.transform = 'translateX(0%)';
     $('intNeedle').classList.remove('on');
     run.readings = [];
     run.started = performance.now();
@@ -94,7 +94,7 @@
     if (r.midi !== want) return;
     // Skip the attack: count readings once the note has held for a moment.
     $('intNeedle').classList.add('on');
-    $('intNeedle').style.left = 50 + Math.max(-50, Math.min(50, r.cents)) + '%';
+    $('intRail').style.transform = `translateX(${Math.max(-50, Math.min(50, r.cents))}%)`;
     if (r.held < 0.25) return;
     run.readings.push(r.cents);
     if (run.readings.length < NEED) return;
